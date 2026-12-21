@@ -107,3 +107,41 @@ ever lost by eviction because entries are clean.
   Profile: about a third of the time is the existence read for a new key
   (Pebble's Get builds an iterator; bloom filters, now enabled, help only for
   data already in sstables), about 13% the commit, about 12% compaction.
+
+## End-to-end measurements (task 5.1)
+
+redis-benchmark against one server on 4 cores, 50 clients, 32-byte values,
+random keys from a 2.5M range (~1.58M distinct keys with 2.5M requests,
+~0.82M with 1M). "RSS" is the server's resident memory after the phase.
+
+Pipelined (`-P 16`, 2.5M requests per phase):
+
+| mode | SET rps | SET p99 | GET rps | GET p99 | RSS after SET / GET | disk |
+|---|---|---|---|---|---|---|
+| memory | 268K | 11.7 ms | 412K | 7.9 ms | 546 / 666 MB | - |
+| memory + commit log | 207K | 15.9 ms | 402K | 8.2 ms | 619 / 772 MB | 182 MB |
+| LSM, 64 MB budget | 65K | 8.4 ms | 67K | 6.8 ms | 156 / 165 MB | 29 MB |
+| LSM, 1 GB budget (all cached) | 90K | 23.0 ms | 241K | 12.0 ms | 745 / 871 MB | 29 MB |
+
+Not pipelined (`-P 1`, 1M requests per phase):
+
+| mode | SET rps | SET p99 | GET rps | GET p99 | RSS after SET / GET |
+|---|---|---|---|---|---|
+| memory | 80K | 1.1 ms | 79K | 1.0 ms | 248 / 310 MB |
+| memory + commit log | 73K | 2.0 ms | 77K | 1.1 ms | 286 / 364 MB |
+| LSM, 64 MB budget | 48K | 5.4 ms | 53K | 4.6 ms | 147 / 159 MB |
+
+Findings:
+
+- The memory bound holds: with a 64 MB budget the server stays at ~160 MB
+  RSS (cache, Pebble block cache and memtables, Go runtime) for a dataset that
+  takes 670-770 MB in memory mode, and reads no longer grow it (before the
+  key-aliasing fix RSS reached ~700 MB after the GET phase).
+- Without pipelining LSM mode delivers 60-70% of memory mode's throughput
+  with p99 around 5 ms; pipelined clients expose the per-write cost: SETs run
+  at about a third of memory mode with the commit log, even when every key is
+  cached (90K vs 207K). This is the cost task 5.2 targets.
+- Cache misses dominate GET with a small budget (67K vs 241K all-cached),
+  as expected for uniformly random reads over a keyspace 10x the budget.
+- Pebble's compressed sstables take 29 MB for data whose commit log takes
+  182 MB.
