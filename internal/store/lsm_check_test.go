@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"reflect"
@@ -47,6 +48,8 @@ func enableTestLSM(s *LockFreeStore) {
 		panic(err)
 	}
 	s.lsmCheck = checkShardAgainstEngine
+	// Low enough that the suite's small containers take the split form too.
+	lsmSplitThreshold = 3
 }
 
 // checkShardAgainstEngine panics with the first difference between a shard's
@@ -95,9 +98,25 @@ func checkShardAgainstEngine(sh *LockFreeShard) {
 		if rec.value == nil {
 			panic(fmt.Sprintf("LSM check: %q is cached but its record holds no value", k))
 		}
+		if isSplit(rec.value) != isSplit(v) {
+			panic(fmt.Sprintf("LSM check: %q split on disk %v, in cache %v", k, isSplit(rec.value), isSplit(v)))
+		}
+		s.completeValue(sh, k, rec.value) // a split container: read its element records
 		if want, got := normalize(v), normalize(rec.value); !reflect.DeepEqual(want, got) {
 			panic(fmt.Sprintf("LSM check: %q differs between cache and engine:\ncache  %v\nengine %v", k, want, got))
 		}
+	}
+	// Every element record belongs to a key whose record is a split header.
+	if err := s.engine.ScanPrefix([]byte{lsmKindElem, sh.idx}, func(k, _ []byte) bool {
+		n, w := binary.Uvarint(k[2:])
+		key := string(k[2+w : 2+w+int(n)])
+		rec, err := decodeRecord(onDisk[key])
+		if err != nil || !isSplit(rec.value) {
+			panic(fmt.Sprintf("LSM check: orphan element record %q of key %q", k[2+w+int(n):], key))
+		}
+		return true
+	}); err != nil {
+		panic(err)
 	}
 	// Side state in RAM must match the records (it may be missing from RAM
 	// for keys that were never loaded, but never differ).

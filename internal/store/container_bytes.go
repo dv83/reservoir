@@ -17,6 +17,7 @@ func (sv *SetValue) putElem(elem string) bool {
 	}
 	sv.Elements[elem] = struct{}{}
 	sv.bytes += int64(len(elem))
+	mark(sv.dirty, elem)
 	return true
 }
 
@@ -28,6 +29,7 @@ func (sv *SetValue) dropElem(elem string) bool {
 	}
 	delete(sv.Elements, elem)
 	sv.bytes -= int64(len(elem))
+	mark(sv.dirty, elem)
 	return true
 }
 
@@ -36,6 +38,7 @@ func (sv *SetValue) resetElems(capacity int) {
 	sv.Elements = make(map[string]struct{}, capacity)
 	sv.bytes = 0
 	sv.totalSize = 0
+	sv.stopTracking() // the next LSM flush rewrites every element
 }
 
 func (s *lwwSet) putAdd(elem string, st hlcStamp) {
@@ -43,6 +46,7 @@ func (s *lwwSet) putAdd(elem string, st hlcStamp) {
 		s.bytes += int64(len(elem)) + stampBytes
 	}
 	s.adds[elem] = st
+	mark(s.dirty, elem)
 }
 
 func (s *lwwSet) putRemove(elem string, st hlcStamp) {
@@ -50,11 +54,13 @@ func (s *lwwSet) putRemove(elem string, st hlcStamp) {
 		s.bytes += int64(len(elem)) + stampBytes
 	}
 	s.removes[elem] = st
+	mark(s.dirty, elem)
 }
 
 func (s *lwwSet) dropAdd(elem string) {
 	if _, ok := s.adds[elem]; ok {
 		delete(s.adds, elem)
+		mark(s.dirty, elem)
 		s.bytes -= int64(len(elem)) + stampBytes
 	}
 }
@@ -62,6 +68,7 @@ func (s *lwwSet) dropAdd(elem string) {
 func (s *lwwSet) dropRemove(elem string) {
 	if _, ok := s.removes[elem]; ok {
 		delete(s.removes, elem)
+		mark(s.dirty, elem)
 		s.bytes -= int64(len(elem)) + stampBytes
 	}
 }
@@ -74,6 +81,7 @@ func (hv *HashValue) putField(field, value string) bool {
 		hv.bytes -= int64(len(field) + len(old))
 	}
 	hv.Fields[field] = value
+	mark(hv.dirty, field)
 	hv.bytes += int64(len(field) + len(value))
 	return !existed
 }
@@ -85,6 +93,7 @@ func (hv *HashValue) dropField(field string) bool {
 		return false
 	}
 	delete(hv.Fields, field)
+	mark(hv.dirty, field)
 	hv.bytes -= int64(len(field) + len(old))
 	return true
 }
@@ -93,6 +102,7 @@ func (hv *HashValue) dropField(field string) bool {
 func (hv *HashValue) resetFields(capacity int) {
 	hv.Fields = make(map[string]string, capacity)
 	hv.bytes = 0
+	hv.stopTracking() // the next LSM flush rewrites every field
 }
 
 func (h *lwwHash) putField(field string, f hashField) {
@@ -100,12 +110,14 @@ func (h *lwwHash) putField(field string, f hashField) {
 		h.bytes -= int64(len(field)+len(old.value)) + stampBytes
 	}
 	h.fields[field] = f
+	mark(h.dirty, field)
 	h.bytes += int64(len(field)+len(f.value)) + stampBytes
 }
 
 func (h *lwwHash) dropField(field string) {
 	if old, ok := h.fields[field]; ok {
 		delete(h.fields, field)
+		mark(h.dirty, field)
 		h.bytes -= int64(len(field)+len(old.value)) + stampBytes
 	}
 }

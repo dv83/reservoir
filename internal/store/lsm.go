@@ -144,6 +144,7 @@ func (s *LockFreeStore) EnableLSM(dir string, opts lsmengine.Options) error {
 	for _, sh := range s.shards {
 		sh.dirty = make(map[string]struct{})
 		sh.loaded = make(map[string]struct{})
+		sh.dropElems = make(map[string]struct{})
 	}
 	// Key counts cover every key on disk, not only the cached ones.
 	var total int64
@@ -190,6 +191,7 @@ func (s *LockFreeStore) LSMEnabled() bool { return s.engine != nil }
 // key's side state — tombstone, TTL register and TTL deadline — so all of it
 // survives eviction and restart together.
 type keyRecord struct {
+	header   bool // the value is a split container: encode it without elements
 	value    *StoredValue
 	tomb     *tombstone
 	ttl      *ttlRec
@@ -222,7 +224,7 @@ func encodeRecord(r keyRecord) ([]byte, error) {
 	e.byte(recVersion)
 	e.byte(flags)
 	if r.value != nil {
-		v, err := encodeValue(r.value)
+		v, err := encodeValueAs(r.value, r.header)
 		if err != nil {
 			return nil, err
 		}
@@ -350,6 +352,7 @@ func (sh *LockFreeShard) load(key string) (*StoredValue, bool) {
 		if rec.value == nil || expired {
 			return nil, false
 		}
+		s.completeValue(sh, key, rec.value)
 		rec.value.touched = touchedUncached
 		return rec.value, true
 	}
@@ -361,6 +364,9 @@ func (sh *LockFreeShard) load(key string) (*StoredValue, bool) {
 		sh.ttlRecs[key] = *rec.ttl
 	}
 	if expired {
+		if isSplit(rec.value) {
+			sh.dropElems[key] = struct{}{}
+		}
 		// Reclaim, as reapExpired does: the key was counted on disk.
 		recordExpiryTombstone(sh, key, rec.value, time.Unix(0, rec.deadline))
 		sh.dirty[key] = struct{}{}
@@ -376,6 +382,7 @@ func (sh *LockFreeShard) load(key string) (*StoredValue, bool) {
 	if rec.value == nil {
 		return nil, false
 	}
+	s.completeValue(sh, key, rec.value)
 	sh.data[key] = rec.value
 	atomic.AddInt64(&s.cachedEntries, 1)
 	s.accountMemoryDelta(sh, rec.value.MemoryUsage())
@@ -491,11 +498,18 @@ func (s *LockFreeStore) evictShard(sh *LockFreeShard, need int64) int64 {
 // left. The caller holds the shard write lock.
 func (s *LockFreeStore) flushShard(sh *LockFreeShard) {
 	b := s.engine.NewBatch()
+	// Element records of split containers that were deleted or replaced go
+	// first: the batch applies in order, so new elements written below stay.
+	for key := range sh.dropElems {
+		b.DeletePrefix(elemPrefix(sh.idx, key))
+	}
 	sh.expiryMu.RLock()
 	for key := range sh.dirty {
 		var r keyRecord
 		if v, ok := sh.data[key]; ok && v != nil {
 			r.value = v
+			_, dropped := sh.dropElems[key]
+			r.header = s.flushElements(b, sh, key, v, dropped)
 		}
 		if t, ok := sh.tombstones[key]; ok {
 			r.tomb = &t
@@ -526,6 +540,7 @@ func (s *LockFreeStore) flushShard(sh *LockFreeShard) {
 		logger.Error("LSM storage: commit failed: %v", err)
 	}
 	clear(sh.dirty)
+	clear(sh.dropElems)
 	if s.lsmCheck != nil {
 		s.lsmCheck(sh)
 	}
@@ -536,6 +551,7 @@ func (s *LockFreeStore) flushShard(sh *LockFreeShard) {
 func (s *LockFreeStore) clearEngineShard(sh *LockFreeShard) {
 	b := s.engine.NewBatch()
 	b.DeletePrefix([]byte{lsmKindValue, sh.idx})
+	b.DeletePrefix([]byte{lsmKindElem, sh.idx})
 	if err := s.engine.Commit(b); err != nil {
 		logger.Error("LSM storage: clear failed: %v", err)
 		return // the records remain, so the filter must keep covering them
@@ -668,6 +684,7 @@ func (s *LockFreeStore) view(sh *LockFreeShard) shardView {
 			return true
 		}
 		if rec.value != nil && !cached {
+			s.completeValue(sh, key, rec.value)
 			v.data[key] = rec.value
 		}
 		if _, ok := v.tombstones[key]; !ok && rec.tomb != nil {

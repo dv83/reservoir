@@ -87,9 +87,9 @@ func TestContainerBytesMatchRecount(t *testing.T) {
 // adding to a small one (it used to walk the whole set on every write).
 func TestSAddCostIndependentOfSetSize(t *testing.T) {
 	if lsmTestDir != "" {
-		// The LSM record holds the whole container, so a write there is still
-		// O(size) (add-lsm-storage, task 5.3); this checks the in-memory accounting.
-		t.Skip("LSM mode re-encodes the whole container on every write")
+		// The cache-vs-engine checker re-reads the whole shard on every write;
+		// TestLSMLargeContainerWriteCost covers LSM mode without it.
+		t.Skip("the LSM checker makes every write O(shard)")
 	}
 	s := createTestStore()
 	defer s.Stop()

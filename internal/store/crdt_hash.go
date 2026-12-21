@@ -16,7 +16,8 @@ import (
 // coordinator.
 type lwwHash struct {
 	fields map[string]hashField
-	bytes  int64 // sum of field + value length + stamp size
+	bytes  int64               // sum of field + value length + stamp size
+	dirty  map[string]struct{} // the owning HashValue's dirty set
 }
 
 // hashField is one field's winning write: its stamp, the value (when it is a
@@ -72,6 +73,7 @@ func (hv *HashValue) ensureCRDT() {
 		return
 	}
 	hv.crdt = newLWWHash()
+	hv.crdt.dirty = hv.dirty
 	for field, value := range hv.Fields {
 		hv.crdt.putField(field, hashField{value: value})
 	}

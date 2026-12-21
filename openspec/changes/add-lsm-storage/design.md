@@ -85,7 +85,8 @@ ever lost by eviction because entries are clean.
   than memory mode. Benchmarks decide whether to batch across commands.
 - Cache misses cost an LSM read; random reads over a cold keyspace are bound by
   the disk.
-- Whole-container encoding makes a write to a large container O(size).
+- Whole-container encoding makes a write to a large container O(size)
+  (resolved for sets and hashes by task 5.3; lists are still encoded whole).
 - A missed persist call would make the cache and the engine diverge until the
   entry is evicted; the cache-vs-engine checker over the full suite guards it.
 
@@ -188,3 +189,34 @@ Without pipelining LSM mode now matches memory mode (about 80K rps: the
 network round trip dominates). Open: a GET that misses the cache costs about
 3 us at the store level (it was 1.2 us before eviction was made strict),
 because every miss fills the cache and triggers eviction.
+
+## Per-element records for large sets and hashes (task 5.3)
+
+A set or hash with more than 128 entries is stored split
+(`internal/store/lsm_split.go`): the key's record keeps a header (type,
+stamps, accounted size, a "split" flag) and each element has its own record
+under `'e' | shard | uvarint(len(key)) | key | element`, holding membership
+and the element's CRDT stamps (for a hash field: value, stamp, tombstone).
+
+- Containers record which elements changed since the last flush, through the
+  same mutation helpers that keep their byte counts; a flush writes only
+  those records and the header. A rebuilt container (reset by a flush stamp or
+  key tombstone) loses its tracking and is rewritten in full.
+- The cache still holds a container whole: a miss reads the header and scans
+  the element records.
+- A container stays split until its key is deleted, expires or gets another
+  value; its element records are then removed by one range delete, placed
+  before the batch's writes so a new value written in the same lock section
+  survives. Small containers stay inline, so the many-small-keys case pays
+  no range tombstones.
+- The cache-vs-engine checker reads split containers back from their element
+  records and rejects orphan element records; under the checker the
+  threshold is 3, so the whole store suite exercises the split form.
+
+2000 SADD + 2000 HSET at the store level: 15 ms into small containers, 21 ms
+into 200K-element ones (before: the suite's 10-minute limit was not enough).
+End to end, redis-benchmark SADD/HSET growing one set and one hash to 300K
+elements in LSM mode: 50K rps each (memory mode: about 100K).
+
+Not covered: lists (their RGA is encoded whole), and reads — SISMEMBER or
+HGET on an uncached large container load all of it.

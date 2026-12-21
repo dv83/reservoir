@@ -17,7 +17,8 @@ import (
 type lwwSet struct {
 	adds    map[string]hlcStamp
 	removes map[string]hlcStamp
-	bytes   int64 // sum over adds and removes of element length + stamp size
+	bytes   int64               // sum over adds and removes of element length + stamp size
+	dirty   map[string]struct{} // the owning SetValue's dirty set
 }
 
 func newLWWSet() *lwwSet {
@@ -87,6 +88,7 @@ func (sv *SetValue) ensureCRDT() {
 		return
 	}
 	sv.crdt = newLWWSet()
+	sv.crdt.dirty = sv.dirty
 	for elem := range sv.Elements {
 		sv.crdt.putAdd(elem, hlcStamp{})
 	}

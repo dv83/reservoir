@@ -48,8 +48,11 @@ func (sh *LockFreeShard) getV(key string) *StoredValue {
 func (sh *LockFreeShard) put(key string, v *StoredValue) {
 	sh.ensure(key)
 	if sh.dirty != nil {
-		if _, had := sh.data[key]; !had {
+		old, had := sh.data[key]
+		if !had {
 			atomic.AddInt64(&sh.owner.cachedEntries, 1)
+		} else if old != v && isSplit(old) {
+			sh.dropElems[key] = struct{}{}
 		}
 		sh.dirty[key] = struct{}{}
 	}
@@ -60,8 +63,11 @@ func (sh *LockFreeShard) put(key string, v *StoredValue) {
 func (sh *LockFreeShard) del(key string) {
 	sh.ensure(key)
 	if sh.dirty != nil {
-		if _, had := sh.data[key]; had {
+		if old, had := sh.data[key]; had {
 			atomic.AddInt64(&sh.owner.cachedEntries, -1)
+			if isSplit(old) {
+				sh.dropElems[key] = struct{}{}
+			}
 		}
 		sh.dirty[key] = struct{}{}
 	}

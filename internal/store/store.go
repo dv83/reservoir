@@ -70,6 +70,7 @@ type LockFreeShard struct {
 	wlocked     bool
 	dirty       map[string]struct{}
 	loaded      map[string]struct{} // records loaded in the current write-lock section
+	dropElems   map[string]struct{} // split containers deleted or replaced in this section (lsm_split.go)
 	filter      keyFilter           // keys with a record in the engine (lsm_filter.go)
 	filterSkips int64               // atomic: engine reads the filter saved
 }
@@ -885,6 +886,7 @@ func (s *LockFreeStore) Clear() {
 		}
 		shard.data = make(map[string]*StoredValue)
 		clear(shard.dirty)
+		clear(shard.dropElems) // the whole shard's element records go below
 		if s.engine != nil {
 			// Per shard and under its lock, so a concurrent write to another
 			// shard is either cleared with its cache entry or kept with it.

@@ -27,6 +27,7 @@ const (
 	flagHLC     = 1 << 0 // an LWW stamp follows
 	flagCounter = 1 << 1 // string: PN-counter state follows the value
 	flagCRDT    = 1 << 2 // set/hash/list: CRDT state follows the plain view
+	flagSplit   = 1 << 3 // set/hash header: elements are separate LSM records (lsm_split.go)
 )
 
 var errCodec = errors.New("store codec: malformed value")
@@ -116,7 +117,11 @@ func (d *decoder) stamp() hlcStamp {
 
 // encodeValue returns the binary encoding of sv. The caller holds the key's
 // shard lock, so container state is stable.
-func encodeValue(sv *StoredValue) ([]byte, error) {
+func encodeValue(sv *StoredValue) ([]byte, error) { return encodeValueAs(sv, false) }
+
+// encodeValueAs encodes sv; with header set, a set or hash is encoded without
+// its elements (they are stored as separate records).
+func encodeValueAs(sv *StoredValue, header bool) ([]byte, error) {
 	if sv.cold != nil {
 		return nil, fmt.Errorf("store codec: cannot encode a tiered (cold) value")
 	}
@@ -145,6 +150,10 @@ func encodeValue(sv *StoredValue) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("store codec: unknown value type %d", sv.Type)
 	}
+	header = header && (sv.Type == ValueTypeSet || sv.Type == ValueTypeHash)
+	if header {
+		flags |= flagSplit
+	}
 	e.byte(codecVersion)
 	e.byte(byte(sv.Type))
 	e.byte(flags)
@@ -163,9 +172,13 @@ func encodeValue(sv *StoredValue) ([]byte, error) {
 			encodeSlots(e, c.N)
 		}
 	case ValueTypeSet:
-		encodeSet(e, sv.SetVal)
+		if !header {
+			encodeSet(e, sv.SetVal)
+		}
 	case ValueTypeHash:
-		encodeHash(e, sv.HashVal)
+		if !header {
+			encodeHash(e, sv.HashVal)
+		}
 	case ValueTypeList:
 		encodeList(e, sv.ListVal)
 	}
@@ -288,9 +301,25 @@ func decodeValue(b []byte) (*StoredValue, error) {
 			sv.counter = c
 		}
 	case ValueTypeSet:
-		sv.SetVal = decodeSet(d, flags&flagCRDT != 0)
+		if flags&flagSplit != 0 {
+			sv.SetVal = NewSetValue()
+			sv.SetVal.split = true
+			if flags&flagCRDT != 0 {
+				sv.SetVal.crdt = newLWWSet()
+			}
+		} else {
+			sv.SetVal = decodeSet(d, flags&flagCRDT != 0)
+		}
 	case ValueTypeHash:
-		sv.HashVal = decodeHash(d, flags&flagCRDT != 0)
+		if flags&flagSplit != 0 {
+			sv.HashVal = NewHashValue()
+			sv.HashVal.split = true
+			if flags&flagCRDT != 0 {
+				sv.HashVal.crdt = newLWWHash()
+			}
+		} else {
+			sv.HashVal = decodeHash(d, flags&flagCRDT != 0)
+		}
 	case ValueTypeList:
 		sv.ListVal = decodeList(d, flags&flagCRDT != 0)
 	default:

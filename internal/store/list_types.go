@@ -84,6 +84,11 @@ type SetValue struct {
 	totalSize int64 // Total number of elements
 	bytes     int64 // sum of member lengths (see container_bytes.go)
 
+	// LSM mode (lsm_split.go): split marks a set stored as per-element
+	// records; dirty holds the elements changed since the last flush.
+	split bool
+	dirty map[string]struct{}
+
 	// crdt holds per-element last-write-wins stamps for cluster convergence. It
 	// is nil for sets only ever touched by the plain (non-cluster) Add/Remove
 	// path, and is created lazily on the first stamped op. When present, the
@@ -317,6 +322,10 @@ type HashValue struct {
 	Fields map[string]string // field-value pairs
 	mu     sync.RWMutex      // For concurrent access safety
 	bytes  int64             // sum of field and value lengths (see container_bytes.go)
+
+	// LSM mode (lsm_split.go): see SetValue.
+	split bool
+	dirty map[string]struct{}
 
 	// crdt holds per-field last-write-wins stamps for cluster convergence. It is
 	// nil for hashes only ever touched by the plain (non-cluster) path, and is
