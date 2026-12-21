@@ -188,7 +188,11 @@ func (s *Server) handleConnection(conn net.Conn) {
 			writer.Write([]byte("-ERR internal server error\r\n"))
 		}
 
-		// Flush after each command for consistency
+		// Flush once the client's pipelined input is drained: a reply per
+		// command costs a write syscall each, the dominant cost under pipelining.
+		if reader.Buffered() > 0 {
+			continue
+		}
 		if flushErr := writer.Flush(); flushErr != nil {
 			if s.cfg.Debug {
 				logger.Debug("Flush error for %s: %v", clientAddr, flushErr)
