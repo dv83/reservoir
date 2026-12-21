@@ -145,3 +145,46 @@ Findings:
   as expected for uniformly random reads over a keyspace 10x the budget.
 - Pebble's compressed sstables take 29 MB for data whose commit log takes
   182 MB.
+
+## Per-write cost (task 5.2)
+
+Profile of a store-level SET of a new key before this task: 51% the existence
+read (`Pebble.Get` builds an iterator and seeks every level), 35% the flush
+(of which the Pebble commit is about half), the rest the store itself.
+
+**Key filter.** Each shard keeps an in-memory Bloom filter of the keys that
+have a record in the engine (`internal/store/lsm_filter.go`). A key the filter
+has never seen has no record, so the read is skipped. Keys are added when
+their record is written and never removed; the filter is rebuilt from the
+startup scan (which already counts keys) and reset per shard by FLUSHALL. It
+grows in doubling layers. Cost: about 12 bits (1.5 bytes) of RAM per key ever
+written, on top of the cache budget; reported as `key_filter_bytes` in
+`/api/lsm`. The cache-vs-engine checker also asserts that every record's key
+is in the filter.
+
+**Commit outside the shard lock: rejected.** After the filter the Pebble
+commit is about a third of a SET, most of it the WAL append and memtable
+insert, which a group commit does not remove; the shard lock is one of 256,
+so holding it across the commit costs little concurrency. Releasing the lock
+before the commit would break the invariant the read path relies on — when a
+shard is unlocked the engine is current, so a cache miss may read it — and
+need a pending-write overlay for evicted and deleted keys. Expected gain
+under 15%, not worth the risk. A 32 MB memtable (instead of 4 MB) was also
+tried: no gain.
+
+Store-level SET of a new key: 4.6 us -> 3.3 us (memory mode 1.0 us).
+
+End to end, same setup as 5.1, also including the reply-flush fix (one write
+per pipelined batch) that landed in between and lifts every mode:
+
+| mode | SET rps | GET rps | RSS after GET |
+|---|---|---|---|
+| memory + commit log, -P 16 | 404K | 827K | 771 MB |
+| LSM 64 MB, -P 16 | 151K (was 65K) | 145K (was 67K) | 175 MB |
+| LSM 1 GB (all cached), -P 16 | 239K (was 90K) | 927K (was 241K) | 748 MB |
+| LSM 64 MB, -P 1 | 86K (was 48K) | 92K (was 53K) | 154 MB |
+
+Without pipelining LSM mode now matches memory mode (about 80K rps: the
+network round trip dominates). Open: a GET that misses the cache costs about
+3 us at the store level (it was 1.2 us before eviction was made strict),
+because every miss fills the cache and triggers eviction.

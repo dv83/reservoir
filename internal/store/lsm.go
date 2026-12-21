@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -139,22 +140,27 @@ func (s *LockFreeStore) EnableLSM(dir string, opts lsmengine.Options) error {
 		return err
 	}
 	s.engine = eng
+	s.filterSeed = maphash.MakeSeed()
 	for _, sh := range s.shards {
 		sh.dirty = make(map[string]struct{})
 		sh.loaded = make(map[string]struct{})
 	}
 	// Key counts cover every key on disk, not only the cached ones.
 	var total int64
+	var hashes []uint64
 	for _, sh := range s.shards {
 		var n int64
-		if err := eng.ScanPrefix([]byte{lsmKindValue, sh.idx}, func(_, v []byte) bool {
+		hashes = hashes[:0]
+		if err := eng.ScanPrefix([]byte{lsmKindValue, sh.idx}, func(k, v []byte) bool {
 			if len(v) > 1 && v[1]&recValue != 0 {
 				n++
 			}
+			hashes = append(hashes, s.filterHashBytes(k[2:]))
 			return true
 		}); err != nil {
 			return err
 		}
+		sh.filter.build(hashes)
 		sh.keyCount = n
 		total += n
 	}
@@ -307,6 +313,11 @@ func (sh *LockFreeShard) ensure(key string) {
 // missing if it has expired. The caller holds the shard lock.
 func (sh *LockFreeShard) load(key string) (*StoredValue, bool) {
 	s := sh.owner
+	if !sh.filter.has(s.filterHash(key)) {
+		// No record was ever written for this key: skip the engine read.
+		atomic.AddInt64(&sh.filterSkips, 1)
+		return nil, false
+	}
 	b, ok, err := s.engine.Get(valueKey(sh.idx, key))
 	if err != nil {
 		logger.Error("LSM storage: read of %q failed: %v", key, err)
@@ -505,6 +516,7 @@ func (s *LockFreeStore) flushShard(sh *LockFreeShard) {
 			continue
 		}
 		b.Set(valueKey(sh.idx, key), enc)
+		sh.filter.add(s.filterHash(key))
 		if r.deadline != 0 {
 			b.Set(expiryKey(r.deadline, sh.idx, key), nil)
 		}
@@ -519,13 +531,16 @@ func (s *LockFreeStore) flushShard(sh *LockFreeShard) {
 	}
 }
 
-// clearEngine deletes every stored value (FLUSHALL in LSM mode).
-func (s *LockFreeStore) clearEngine() {
+// clearEngineShard deletes every stored value of one shard (FLUSHALL in LSM
+// mode). The caller holds the shard write lock.
+func (s *LockFreeStore) clearEngineShard(sh *LockFreeShard) {
 	b := s.engine.NewBatch()
-	b.DeletePrefix([]byte{lsmKindValue})
+	b.DeletePrefix([]byte{lsmKindValue, sh.idx})
 	if err := s.engine.Commit(b); err != nil {
 		logger.Error("LSM storage: clear failed: %v", err)
+		return // the records remain, so the filter must keep covering them
 	}
+	sh.filter.reset()
 }
 
 func (s *LockFreeStore) closeLSM() {
@@ -769,13 +784,18 @@ func (s *LockFreeStore) LSMStats() map[string]interface{} {
 	}
 	es := s.engine.Stats()
 	var mapped int
+	var filterBytes, filterSkips int64
 	for _, sh := range s.shards {
 		sh.mu.RLock()
 		mapped += len(sh.data)
+		filterBytes += sh.filter.bytes()
 		sh.mu.RUnlock()
+		filterSkips += atomic.LoadInt64(&sh.filterSkips)
 	}
 	return map[string]interface{}{
 		"cache_map_entries":   mapped,
+		"key_filter_bytes":    filterBytes,
+		"key_filter_skips":    filterSkips,
 		"cache_budget":        s.limits.MaxMemoryUsage,
 		"cache_usage":         s.cacheUsage(),
 		"cache_entries":       atomic.LoadInt64(&s.cachedEntries),

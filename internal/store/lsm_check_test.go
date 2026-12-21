@@ -61,6 +61,13 @@ func checkShardAgainstEngine(sh *LockFreeShard) {
 		panic(err)
 	}
 	var missing, extra []string
+	// The key filter must cover every record: a key it does not know is
+	// treated as absent without reading the engine.
+	for k := range onDisk {
+		if !sh.filter.has(s.filterHash(k)) {
+			panic(fmt.Sprintf("LSM key filter of shard %d misses %q, which has a record", sh.idx, k))
+		}
+	}
 	for k := range sh.data {
 		if _, ok := onDisk[k]; !ok {
 			missing = append(missing, k)

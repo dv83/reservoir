@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"hash/maphash"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -64,11 +65,13 @@ type LockFreeShard struct {
 	// LSM storage mode (lsm.go): the owning store, this shard's index (the
 	// engine key prefix), whether the write lock is held, and the keys touched
 	// under it. dirty is nil in memory mode.
-	owner   *LockFreeStore
-	idx     byte
-	wlocked bool
-	dirty   map[string]struct{}
-	loaded  map[string]struct{} // records loaded in the current write-lock section
+	owner       *LockFreeStore
+	idx         byte
+	wlocked     bool
+	dirty       map[string]struct{}
+	loaded      map[string]struct{} // records loaded in the current write-lock section
+	filter      keyFilter           // keys with a record in the engine (lsm_filter.go)
+	filterSkips int64               // atomic: engine reads the filter saved
 }
 
 // tombstone marks a key as deleted at a given LWW stamp, retained until GC.
@@ -129,10 +132,11 @@ type LockFreeStore struct {
 	// lsmStartedWarm: the engine held keys at start, so the cache is partial.
 	lsmStartedWarm bool
 	// LSM expiry-index reaper (lsm.go): stop/done channels and entries handled.
-	lsmStop   chan struct{}
-	lsmDone   chan struct{}
-	lsmReaped int64
-	gcHand    int // next shard for LSM-mode tombstone GC
+	lsmStop    chan struct{}
+	lsmDone    chan struct{}
+	lsmReaped  int64
+	filterSeed maphash.Seed
+	gcHand     int // next shard for LSM-mode tombstone GC
 	// cachedEntries counts keys in the LSM cache (lsm.go, cacheUsage).
 	cachedEntries int64
 	_             [16]byte // padding до cache line boundary
@@ -881,8 +885,10 @@ func (s *LockFreeStore) Clear() {
 		}
 		shard.data = make(map[string]*StoredValue)
 		clear(shard.dirty)
-		if s.engine != nil && i == 0 {
-			s.clearEngine()
+		if s.engine != nil {
+			// Per shard and under its lock, so a concurrent write to another
+			// shard is either cleared with its cache entry or kept with it.
+			s.clearEngineShard(shard)
 		}
 		shard.mu.Unlock()
 
