@@ -97,6 +97,23 @@ log, which rebuilds the value files on every start.
 curl http://localhost:8080/api/tier   # budget, cold keys/bytes, spills, cold reads, GC
 ```
 
+### LSM Storage (more keys than RAM)
+
+With `--storage=lsm` keys and values live in an embedded LSM engine (Pebble) on
+disk behind a cache bounded by `--max-memory`; restart needs no replay. It
+replaces the commit log and tiering (both are refused with it). Spec:
+`openspec/specs/lsm-storage/spec.md`.
+
+```bash
+./reservoir --storage=lsm --lsm-dir=./data/lsm --max-memory=1073741824 --monitoring-enabled
+./reservoir --storage=lsm --lsm-sync-writes   # fsync every write instead of every 100ms
+curl http://localhost:8080/api/lsm            # cache, evictions, key filter, engine stats
+scripts/lsm-bench.sh lsm 7403 --storage=lsm --lsm-dir=lsm --max-memory=67108864
+
+# Store tests with every shard cache checked against the engine after each write
+RESERVOIR_TEST_LSM=1 go test ./internal/store/
+```
+
 ### Testing the Server
 
 ```bash
