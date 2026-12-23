@@ -92,7 +92,11 @@ func (c *pnCounter) clone() *pnCounter {
 // memoryEstimate approximates the counter's heap footprint (a key + value pair
 // per contributing node in each of the two maps) for memory accounting.
 func (c *pnCounter) memoryEstimate() int64 {
-	return int64(len(c.P)+len(c.N)) * 16 // uint64 key + int64 value per entry
+	if c.P == nil && c.N == nil {
+		return 0
+	}
+	// The counter struct and its two per-origin maps (uint64 -> int64).
+	return 64 + mapMem(len(c.P), 16) + mapMem(len(c.N), 16)
 }
 
 // CounterState is the exported snapshot of a PN-counter exchanged across the
@@ -162,7 +166,7 @@ func (s *LockFreeStore) storeCounter(shard *LockFreeShard, key string, ctr *pnCo
 		Type:       ValueTypeString,
 		StringVal:  newValueStr,
 		counter:    ctr,
-		memorySize: int64(len(key)+len(newValueStr)) + ctr.memoryEstimate(),
+		memorySize: stringMem(key, newValueStr) + ctr.memoryEstimate(),
 	}
 	shard.put(key, newSV)
 

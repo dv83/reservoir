@@ -252,7 +252,7 @@ func (s *LockFreeStore) SAddLWW(key string, physical int64, logical uint32, orig
 		storedSet.SetVal = setValue
 		memoryDelta := storedSet.MemoryUsage()
 		if s.wouldExceedMemory(shard, memoryDelta) {
-			return 0, pkgErrors.NewMemoryLimit(atomic.LoadInt64(&s.totalMemory)+memoryDelta, s.limits.MaxMemoryUsage)
+			return 0, pkgErrors.NewMemoryLimit(s.usedMemory()+memoryDelta, s.limits.MaxMemoryUsage)
 		}
 		shard.put(key, storedSet)
 		atomic.AddInt64(&shard.keyCount, 1)
@@ -321,7 +321,7 @@ func (s *LockFreeStore) SRemLWW(key string, physical int64, logical uint32, orig
 		storedSet.SetVal = setValue
 		memoryDelta := storedSet.MemoryUsage()
 		if s.wouldExceedMemory(shard, memoryDelta) {
-			return 0, pkgErrors.NewMemoryLimit(atomic.LoadInt64(&s.totalMemory)+memoryDelta, s.limits.MaxMemoryUsage)
+			return 0, pkgErrors.NewMemoryLimit(s.usedMemory()+memoryDelta, s.limits.MaxMemoryUsage)
 		}
 		shard.put(key, storedSet)
 		atomic.AddInt64(&shard.keyCount, 1)

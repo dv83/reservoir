@@ -52,7 +52,7 @@ func (s *LockFreeStore) SAdd(key string, members ...string) (logN int64, logErr 
 		// creation and the generic Delete path — which frees MemoryUsage() —
 		// are symmetric, matching lists and hashes.
 		memoryDelta := storedSet.MemoryUsage()
-		newMemory := atomic.LoadInt64(&s.totalMemory) + memoryDelta
+		newMemory := s.usedMemory() + memoryDelta
 
 		if s.wouldExceedMemory(shard, memoryDelta) {
 			return 0, pkgErrors.NewMemoryLimit(newMemory, s.limits.MaxMemoryUsage)

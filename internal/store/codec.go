@@ -331,7 +331,9 @@ func decodeValue(b []byte) (*StoredValue, error) {
 	if d.err != nil {
 		return nil, d.err
 	}
-	sv.memorySize = mem
+	if sv.Type != ValueTypeList || (sv.ListVal != nil && sv.ListVal.rga != nil) {
+		sv.memorySize = mem
+	}
 	return sv, nil
 }
 

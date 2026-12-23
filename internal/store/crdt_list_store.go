@@ -131,13 +131,17 @@ func (s *LockFreeStore) commitListWrite(shard *LockFreeShard, key string, list *
 	if !existed {
 		newSV := newStoredList(list)
 		mem := newSV.MemoryUsage()
+		newSV.memorySize = mem
 		shard.put(key, newSV)
 		s.accountKeyAdded(shard, mem)
 		return
 	}
+	// memorySize holds what this list is accounted at: MemoryUsage never
+	// caches for lists, so without it every write added the whole list again.
 	old := sv.memorySize
 	sv.memorySize = 0
-	delta := sv.MemoryUsage() - old
+	sv.memorySize = sv.MemoryUsage()
+	delta := sv.memorySize - old
 	atomic.AddInt64(&shard.memoryUsage, delta)
 	atomic.AddInt64(&s.totalMemory, delta)
 }

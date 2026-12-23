@@ -10,13 +10,18 @@ import "unsafe"
 
 var stampBytes = int64(unsafe.Sizeof(hlcStamp{}))
 
+// fieldMem is a hash field's accounted size: both allocations and its map entry.
+func fieldMem(field, value string) int64 {
+	return allocSize(int64(len(field))) + allocSize(int64(len(value))) + hashFieldOverhead
+}
+
 // putElem adds elem to the materialized members if absent. The caller holds sv.mu.
 func (sv *SetValue) putElem(elem string) bool {
 	if _, ok := sv.Elements[elem]; ok {
 		return false
 	}
 	sv.Elements[elem] = struct{}{}
-	sv.bytes += int64(len(elem))
+	sv.bytes += allocSize(int64(len(elem))) + setElemOverhead
 	mark(sv.dirty, elem)
 	return true
 }
@@ -28,7 +33,7 @@ func (sv *SetValue) dropElem(elem string) bool {
 		return false
 	}
 	delete(sv.Elements, elem)
-	sv.bytes -= int64(len(elem))
+	sv.bytes -= allocSize(int64(len(elem))) + setElemOverhead
 	mark(sv.dirty, elem)
 	return true
 }
@@ -43,7 +48,7 @@ func (sv *SetValue) resetElems(capacity int) {
 
 func (s *lwwSet) putAdd(elem string, st hlcStamp) {
 	if _, ok := s.adds[elem]; !ok {
-		s.bytes += int64(len(elem)) + stampBytes
+		s.bytes += int64(len(elem)) + stampBytes + setStampOverhead
 	}
 	s.adds[elem] = st
 	mark(s.dirty, elem)
@@ -51,7 +56,7 @@ func (s *lwwSet) putAdd(elem string, st hlcStamp) {
 
 func (s *lwwSet) putRemove(elem string, st hlcStamp) {
 	if _, ok := s.removes[elem]; !ok {
-		s.bytes += int64(len(elem)) + stampBytes
+		s.bytes += int64(len(elem)) + stampBytes + setStampOverhead
 	}
 	s.removes[elem] = st
 	mark(s.dirty, elem)
@@ -61,7 +66,7 @@ func (s *lwwSet) dropAdd(elem string) {
 	if _, ok := s.adds[elem]; ok {
 		delete(s.adds, elem)
 		mark(s.dirty, elem)
-		s.bytes -= int64(len(elem)) + stampBytes
+		s.bytes -= int64(len(elem)) + stampBytes + setStampOverhead
 	}
 }
 
@@ -69,7 +74,7 @@ func (s *lwwSet) dropRemove(elem string) {
 	if _, ok := s.removes[elem]; ok {
 		delete(s.removes, elem)
 		mark(s.dirty, elem)
-		s.bytes -= int64(len(elem)) + stampBytes
+		s.bytes -= int64(len(elem)) + stampBytes + setStampOverhead
 	}
 }
 
@@ -78,11 +83,11 @@ func (s *lwwSet) dropRemove(elem string) {
 func (hv *HashValue) putField(field, value string) bool {
 	old, existed := hv.Fields[field]
 	if existed {
-		hv.bytes -= int64(len(field) + len(old))
+		hv.bytes -= fieldMem(field, old)
 	}
 	hv.Fields[field] = value
 	mark(hv.dirty, field)
-	hv.bytes += int64(len(field) + len(value))
+	hv.bytes += fieldMem(field, value)
 	return !existed
 }
 
@@ -94,7 +99,7 @@ func (hv *HashValue) dropField(field string) bool {
 	}
 	delete(hv.Fields, field)
 	mark(hv.dirty, field)
-	hv.bytes -= int64(len(field) + len(old))
+	hv.bytes -= fieldMem(field, old)
 	return true
 }
 
@@ -107,18 +112,18 @@ func (hv *HashValue) resetFields(capacity int) {
 
 func (h *lwwHash) putField(field string, f hashField) {
 	if old, ok := h.fields[field]; ok {
-		h.bytes -= int64(len(field)+len(old.value)) + stampBytes
+		h.bytes -= int64(len(field)+len(old.value)) + stampBytes + hashStampOverhead
 	}
 	h.fields[field] = f
 	mark(h.dirty, field)
-	h.bytes += int64(len(field)+len(f.value)) + stampBytes
+	h.bytes += int64(len(field)+len(f.value)) + stampBytes + hashStampOverhead
 }
 
 func (h *lwwHash) dropField(field string) {
 	if old, ok := h.fields[field]; ok {
 		delete(h.fields, field)
 		mark(h.dirty, field)
-		h.bytes -= int64(len(field)+len(old.value)) + stampBytes
+		h.bytes -= int64(len(field)+len(old.value)) + stampBytes + hashStampOverhead
 	}
 }
 
@@ -126,14 +131,14 @@ func (h *lwwHash) dropField(field string) {
 // incremental counts are checked against in tests.
 func (sv *SetValue) recountBytes() (elems, crdt int64) {
 	for e := range sv.Elements {
-		elems += int64(len(e))
+		elems += allocSize(int64(len(e))) + setElemOverhead
 	}
 	if sv.crdt != nil {
 		for e := range sv.crdt.adds {
-			crdt += int64(len(e)) + stampBytes
+			crdt += int64(len(e)) + stampBytes + setStampOverhead
 		}
 		for e := range sv.crdt.removes {
-			crdt += int64(len(e)) + stampBytes
+			crdt += int64(len(e)) + stampBytes + setStampOverhead
 		}
 	}
 	return elems, crdt
@@ -141,11 +146,11 @@ func (sv *SetValue) recountBytes() (elems, crdt int64) {
 
 func (hv *HashValue) recountBytes() (fields, crdt int64) {
 	for f, v := range hv.Fields {
-		fields += int64(len(f) + len(v))
+		fields += fieldMem(f, v)
 	}
 	if hv.crdt != nil {
 		for f, fl := range hv.crdt.fields {
-			crdt += int64(len(f)+len(fl.value)) + stampBytes
+			crdt += int64(len(f)+len(fl.value)) + stampBytes + hashStampOverhead
 		}
 	}
 	return fields, crdt

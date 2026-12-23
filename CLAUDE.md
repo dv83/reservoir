@@ -85,6 +85,15 @@ curl http://localhost:8080/api/stats
 **Note**: When running high-load tests with `redis-benchmark -c 200`, the default rate limit (2000/min) should be
 sufficient. If you see connection rejections, increase the rate limit or disable it temporarily.
 
+### Memory Limit
+
+`--max-memory` bounds the memory the stored data occupies. Accounting models the
+Go heap (allocation size classes, per-key and per-element overhead; constants in
+`internal/store/memory_size.go`) and is calibrated by `TestAccountedMemoryTracksHeap`
+to stay within about 25% of the real heap for every data type. Writes that would
+exceed the limit fail with `MEMORY_LIMIT`. Process RSS is higher than the limit:
+the Go garbage collector keeps headroom (up to about 1.5x on a full node).
+
 ### Tiered Storage (values larger than RAM)
 
 With tiering, string values beyond `--max-memory` move to value files on disk

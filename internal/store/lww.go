@@ -49,7 +49,7 @@ func (s *LockFreeStore) SetWithHLC(key, value string, stamp hlcStamp) (bool, err
 	newSV := &StoredValue{
 		Type:       ValueTypeString,
 		StringVal:  valueCopy,
-		memorySize: keyLen + valueLen,
+		memorySize: stringMem(key, value),
 		hlc:        stamp,
 	}
 
@@ -79,7 +79,7 @@ func (s *LockFreeStore) SetWithHLC(key, value string, stamp hlcStamp) (bool, err
 	}
 	if s.wouldExceedMemory(shard, memoryDelta) {
 		shard.mu.Unlock()
-		return false, pkgErrors.NewMemoryLimit(atomic.LoadInt64(&s.totalMemory)+memoryDelta, s.limits.MaxMemoryUsage)
+		return false, pkgErrors.NewMemoryLimit(s.usedMemory()+memoryDelta, s.limits.MaxMemoryUsage)
 	}
 	shard.put(keyCopy, newSV)
 	// This write supersedes any tombstone for the key.
@@ -232,7 +232,8 @@ func (s *LockFreeStore) gcTombstones(retain time.Duration) int {
 			} else if pruned > 0 {
 				old := v.memorySize
 				v.memorySize = 0
-				delta := v.MemoryUsage() - old
+				v.memorySize = v.MemoryUsage() // lists do not cache it themselves
+				delta := v.memorySize - old
 				atomic.AddInt64(&shard.memoryUsage, delta)
 				atomic.AddInt64(&s.totalMemory, delta)
 			}

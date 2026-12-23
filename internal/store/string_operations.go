@@ -37,7 +37,7 @@ func (s *LockFreeStore) SetWithOptions(key, value string, opts SetOptions) (bool
 	storedValue := &StoredValue{
 		Type:       ValueTypeString,
 		StringVal:  valueCopy,
-		memorySize: keyLen + valueLen,
+		memorySize: stringMem(key, value),
 	}
 
 	hash := FastHash(key)
@@ -61,7 +61,7 @@ func (s *LockFreeStore) SetWithOptions(key, value string, opts SetOptions) (bool
 	}
 	if s.wouldExceedMemory(shard, memoryDelta) {
 		shard.mu.Unlock()
-		return false, pkgErrors.NewMemoryLimit(atomic.LoadInt64(&s.totalMemory)+memoryDelta, s.limits.MaxMemoryUsage)
+		return false, pkgErrors.NewMemoryLimit(s.usedMemory()+memoryDelta, s.limits.MaxMemoryUsage)
 	}
 	shard.put(keyCopy, storedValue)
 
@@ -111,7 +111,7 @@ func (s *LockFreeStore) Set(key, value string) error {
 	storedValue := &StoredValue{
 		Type:       ValueTypeString,
 		StringVal:  valueCopy,
-		memorySize: keyLen + valueLen,
+		memorySize: stringMem(key, value),
 	}
 
 	// Single hash, minimal operations
@@ -131,7 +131,7 @@ func (s *LockFreeStore) Set(key, value string) error {
 	// reject writes that would push total memory past MaxMemoryUsage.
 	if s.wouldExceedMemory(shard, memoryDelta) {
 		shard.mu.Unlock()
-		return pkgErrors.NewMemoryLimit(atomic.LoadInt64(&s.totalMemory)+memoryDelta, s.limits.MaxMemoryUsage)
+		return pkgErrors.NewMemoryLimit(s.usedMemory()+memoryDelta, s.limits.MaxMemoryUsage)
 	}
 	shard.put(keyCopy, storedValue)
 	// A plain SET clears any previous TTL on the key (Redis semantics).
@@ -370,7 +370,7 @@ func (s *LockFreeStore) IncrBy(key string, increment int64) (int64, error) {
 	newSV := &StoredValue{
 		Type:       ValueTypeString,
 		StringVal:  newValueStr,
-		memorySize: int64(len(key) + len(newValueStr)),
+		memorySize: stringMem(key, newValueStr),
 	}
 	shard.put(key, newSV)
 
@@ -433,7 +433,7 @@ func (s *LockFreeStore) Append(key, value string) (int64, error) {
 	newSV := &StoredValue{
 		Type:       ValueTypeString,
 		StringVal:  newValue,
-		memorySize: int64(len(key) + len(newValue)),
+		memorySize: stringMem(key, newValue),
 	}
 	shard.put(key, newSV)
 
@@ -502,7 +502,7 @@ func (s *LockFreeStore) GetSet(key, value string) (string, bool, error) {
 	newSV := &StoredValue{
 		Type:       ValueTypeString,
 		StringVal:  value,
-		memorySize: int64(len(key) + len(value)),
+		memorySize: stringMem(key, value),
 	}
 	shard.put(key, newSV)
 	// GETSET discards any TTL, as SET does (Redis semantics).

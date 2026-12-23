@@ -781,7 +781,7 @@ const lsmGCShardsPerPass = 8
 // bytes the store accounts: the StoredValue allocation (96 bytes) and its map
 // slot (key header, value pointer, control bytes at the map's load factor).
 // Without it a cache of small keys used five times its budget.
-const lsmEntryOverhead = 144
+const lsmEntryOverhead = keyOverhead
 
 // cacheUsage is the LSM cache's memory: accounted bytes plus the per-entry
 // overhead. The budget and eviction are measured against it.

@@ -744,10 +744,8 @@ func (lv *ListValue) MemoryUsage() int64 {
 
 	size := lv.deque.MemoryUsage() + int64(unsafe.Sizeof(*lv))
 	if lv.rga != nil {
-		elemOverhead := int64(unsafe.Sizeof(rgaElem{}))
-		for _, e := range lv.rga.elems {
-			size += elemOverhead + int64(len(e.value))
-		}
+		// O(1): the element values are counted by the deque.
+		size += int64(len(lv.rga.elems)) * rgaElemOverhead
 	}
 	return size
 }
@@ -870,7 +868,10 @@ func (sv *StoredValue) Reset() {
 // recompute the current size rather than trusting a stale cache. This keeps the
 // delete paths — which free MemoryUsage() — accurate as a list grows and shrinks.
 func (sv *StoredValue) MemoryUsage() int64 {
-	if sv.Type != ValueTypeList && sv.memorySize > 0 {
+	// A cached size is what the value is accounted at. Plain lists never cache
+	// (they change in place and their operations account by before/after
+	// difference); CRDT lists cache through commitListWrite.
+	if sv.memorySize > 0 && (sv.Type != ValueTypeList || (sv.ListVal != nil && sv.ListVal.rga != nil)) {
 		return sv.memorySize
 	}
 
@@ -878,7 +879,7 @@ func (sv *StoredValue) MemoryUsage() int64 {
 
 	switch sv.Type {
 	case ValueTypeString:
-		size += int64(len(sv.StringVal))
+		size += allocSize(int64(len(sv.StringVal)))
 		if sv.counter != nil {
 			size += sv.counter.memoryEstimate()
 		}
@@ -894,10 +895,7 @@ func (sv *StoredValue) MemoryUsage() int64 {
 		}
 	case ValueTypeHash:
 		if sv.HashVal != nil {
-			size += int64(unsafe.Sizeof(*sv.HashVal))
-			for field, value := range sv.HashVal.Fields {
-				size += int64(len(field) + len(value))
-			}
+			size += sv.HashVal.MemoryUsage()
 		}
 	}
 

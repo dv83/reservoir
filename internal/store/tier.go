@@ -142,10 +142,7 @@ func (s *LockFreeStore) wouldExceedMemory(held *LockFreeShard, delta int64) bool
 	if s.limits == nil || s.limits.MaxMemoryUsage <= 0 || delta <= 0 {
 		return false
 	}
-	used := atomic.LoadInt64(&s.totalMemory)
-	if s.engine != nil {
-		used = s.cacheUsage()
-	}
+	used := s.usedMemory()
 	over := used + delta - s.limits.MaxMemoryUsage
 	if over <= 0 {
 		return false
@@ -165,7 +162,7 @@ func (s *LockFreeStore) wouldExceedMemory(held *LockFreeShard, delta int64) bool
 		// Free a little more than needed, so the next writes do not spill
 		// again at once.
 		freed := s.spill(held, over+s.limits.MaxMemoryUsage/100)
-		over = atomic.LoadInt64(&s.totalMemory) + delta - s.limits.MaxMemoryUsage
+		over = s.usedMemory() + delta - s.limits.MaxMemoryUsage
 		if over <= 0 {
 			return false
 		}
@@ -225,7 +222,7 @@ func (s *LockFreeStore) spillShard(shard *LockFreeShard, need int64) int64 {
 		cold := *sv
 		cold.StringVal = ""
 		cold.cold = &ref
-		saved := int64(ref.ValLen) - coldRefSize
+		saved := allocSize(int64(ref.ValLen)) - coldRefSize
 		cold.memorySize = sv.MemoryUsage() - saved
 		shard.put(key, &cold)
 		s.accountMemoryDelta(shard, -saved)
@@ -331,7 +328,7 @@ func (s *LockFreeStore) TierStats() map[string]interface{} {
 	}
 	return map[string]interface{}{
 		"memory_budget":       s.limits.MaxMemoryUsage,
-		"memory_used":         atomic.LoadInt64(&s.totalMemory),
+		"memory_used":         s.usedMemory(),
 		"cold_keys":           coldKeys,
 		"cold_value_bytes":    coldBytes,
 		"value_files":         ls.Files,

@@ -713,10 +713,7 @@ func (s *LockFreeStore) accountMemoryDelta(shard *LockFreeShard, delta int64) {
 
 // GetMemoryUsage - отримання загального використання пам'яті
 func (s *LockFreeStore) GetMemoryUsage() int64 {
-	if s.engine != nil {
-		return s.cacheUsage() // LSM mode: the cache, including per-entry overhead
-	}
-	return atomic.LoadInt64(&s.totalMemory)
+	return s.usedMemory()
 }
 
 // GetKeyCount - отримання загальної кількості ключів
@@ -987,7 +984,7 @@ func (s *LockFreeStore) SetStoredValue(key string, value *StoredValue) error {
 	}
 
 	// Check memory limits
-	newMemory := atomic.LoadInt64(&s.totalMemory) + memoryDelta
+	newMemory := s.usedMemory() + memoryDelta
 	if s.wouldExceedMemory(shard, memoryDelta) {
 		if !exists(shard.data, key) {
 			atomic.AddInt64(&shard.keyCount, -1)
