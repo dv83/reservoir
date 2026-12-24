@@ -209,6 +209,15 @@ open http://localhost:8081/cluster    # Node 2 cluster status
 open http://localhost:8082/cluster    # Node 3 cluster status
 ```
 
+#### Replication Under Load
+
+Replication events and anti-entropy digests use their own connection per peer
+(`internal/cluster/stream.go`), separate from heartbeats. When peers cannot keep up,
+writers on the sending node wait instead of events being dropped. A peer that makes no
+progress for about 2 seconds is marked lagging and skipped; when it reads again, reconnects
+or joins, it is sent the state of every shard. Per-peer queue, lag and resync counters are
+in `replication_stats.peers` of `/api/nodes`.
+
 #### Cluster Features
 
 - **True Multi-Master Architecture**: All nodes accept writes and replicate to others
@@ -218,7 +227,7 @@ open http://localhost:8082/cluster    # Node 3 cluster status
 - **SWIM-style Heartbeat**: Failure detection with configurable timeouts
 - **Vector Clocks**: Distributed timestamp ordering for consistency
 - **Asynchronous Replication**: Write operations replicated to all nodes
-- **Zero-performance Impact**: Replication happens in background without blocking operations
+- **Backpressure**: Writers slow down to what the peers can apply; a hung peer is skipped and resynced later
 - **Data Consistency**: Guaranteed synchronization across all cluster nodes
 
 ## Architecture
@@ -248,7 +257,7 @@ open http://localhost:8082/cluster    # Node 3 cluster status
 - **Complete write replication** - all 15+ data-modifying operations
 - **SWIM-style heartbeat** for failure detection
 - **Vector clock optimization** with lock-free local counters
-- **Async replication** with batched events and retry mechanisms
+- **Async replication** with batched events, backpressure and full resync after a gap
 - **UUIDv7 node identifiers** for time-ordered unique IDs
 
 4. **Commit Log & Persistence** (`internal/commitlog/`)
@@ -657,8 +666,8 @@ curl http://localhost:8080/docs
 - `internal/protocol/parser.go` - Zero-copy Redis protocol parser
 
 **Clustering & Replication:**
-- `internal/cluster/manager.go` - Multi-master cluster management
-- `internal/cluster/replication.go` - Async replication with vector clocks
+- `internal/cluster/cluster.go` - Multi-master cluster management, replication loop
+- `internal/cluster/stream.go` - Per-peer data stream: backpressure, lagging peers, resync
 - `internal/cluster/transport.go` - Node communication and heartbeat
 
 **Persistence & Recovery:**

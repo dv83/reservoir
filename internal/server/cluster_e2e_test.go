@@ -847,3 +847,60 @@ func TestClusterLargeListConcurrentPushes(t *testing.T) {
 		t.Fatalf("%d of %d tail pushes present", seen, 3*perNode)
 	}
 }
+
+// TestClusterBurstConvergesWithoutAntiEntropy (reliable-replication): one node
+// takes a burst far larger than its replication queue, on one hot list and
+// across many keys. The other nodes hold all of it soon after; periodic
+// anti-entropy, at one shard every two seconds, could not have repaired a
+// loss in that time. A node that joins afterwards receives everything too.
+func TestClusterBurstConvergesWithoutAntiEntropy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping cluster e2e test in -short mode")
+	}
+	nodes := newE2ECluster(t)
+	const writers, perWriter = 8, 12000 // 96K list pushes and 96K sets
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				nodes[0].rpush("hot", fmt.Sprintf("w%d-%06d", w, i))
+				nodes[0].set(fmt.Sprintf("k%d-%06d", w, i), "v")
+			}
+		}(w)
+	}
+	wg.Wait()
+	holdsAll := func(nd *e2eNode) bool {
+		n, _ := nd.store.LLen("hot")
+		return n == writers*perWriter && nd.store.GetKeyCount() == writers*perWriter+1
+	}
+	start := time.Now()
+	if !eventually(20*time.Second, func() bool { return holdsAll(nodes[1]) && holdsAll(nodes[2]) }) {
+		for i, nd := range nodes {
+			n, _ := nd.store.LLen("hot")
+			t.Logf("node %d: list %d, keys %d", i, n, nd.store.GetKeyCount())
+		}
+		t.Fatalf("the burst did not reach every node: %+v", nodes[0].cm.GetReplicationStats())
+	}
+	t.Logf("converged %v after the last write", time.Since(start))
+	want, _ := nodes[0].store.LRange("hot", 0, -1)
+
+	joined := newE2ENode(t, nodes[0].cm.GetLocalNode().ClusterID)
+	defer joined.stop()
+	if err := joined.cm.JoinCluster("127.0.0.1", nodes[0].port); err != nil {
+		t.Fatal(err)
+	}
+	if !eventually(20*time.Second, func() bool { return holdsAll(joined) }) {
+		n, _ := joined.store.LLen("hot")
+		t.Fatalf("the joined node holds a list of %d and %d keys", n, joined.store.GetKeyCount())
+	}
+	for i, nd := range append(nodes[1:], joined) {
+		got, _ := nd.store.LRange("hot", 0, -1)
+		for j := range want {
+			if got[j] != want[j] {
+				t.Fatalf("node %d: list differs at %d", i+1, j)
+			}
+		}
+	}
+}

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -73,9 +74,15 @@ type Transport struct {
 
 	// Connection pools (inspired by KeyDB's connection management)
 	connections   map[UUIDv7]*nodeConnection
-	addresses     map[UUIDv7]string    // nodeID -> "host:port", for reconnecting after a transient failure
-	lastDial      map[UUIDv7]time.Time // nodeID -> last redial attempt, to rate-limit reconnection
+	addresses     map[UUIDv7]string      // nodeID -> "host:port", for reconnecting after a transient failure
+	lastDial      map[UUIDv7]time.Time   // nodeID -> last redial attempt, to rate-limit reconnection
+	streams       map[UUIDv7]*peerStream // data streams, one per peer (see stream.go)
+	accepted      map[net.Conn]struct{}  // incoming connections, closed on Stop
+	stopped       bool
 	connectionsMu sync.RWMutex
+
+	// digests builds the shard digests streams send; set before Start.
+	digests digestSource
 
 	// Message handlers
 	handlers   map[MessageType]MessageHandler
@@ -86,8 +93,10 @@ type Transport struct {
 	outgoing chan *outgoingMessage
 
 	// Control
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopCh     chan struct{}
+	dialCtx    context.Context // cancelled on Stop
+	cancelDial context.CancelFunc
+	wg         sync.WaitGroup
 
 	// authKey is the shared cluster secret used to HMAC-authenticate inter-node
 	// messages. When nil, authentication is disabled (backward compatible).
@@ -162,11 +171,17 @@ type outgoingMessage struct {
 
 // NewTransport creates a new transport layer
 func NewTransport(node *Node) *Transport {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Transport{
 		node:        node,
 		connections: make(map[UUIDv7]*nodeConnection),
 		addresses:   make(map[UUIDv7]string),
 		lastDial:    make(map[UUIDv7]time.Time),
+		streams:     make(map[UUIDv7]*peerStream),
+		accepted:    make(map[net.Conn]struct{}),
+		digests:     noDigests{},
+		dialCtx:     ctx,
+		cancelDial:  cancel,
 		handlers:    make(map[MessageType]MessageHandler),
 		incoming:    make(chan *Message, 1000),
 		outgoing:    make(chan *outgoingMessage, 1000),
@@ -197,15 +212,24 @@ func (t *Transport) Start() error {
 // Stop stops the transport layer
 func (t *Transport) Stop() {
 	close(t.stopCh)
+	t.cancelDial()
 
 	if t.listener != nil {
 		t.listener.Close()
 	}
 
-	// Close all connections (stops their per-peer send workers too).
+	// Close all connections (stops their per-peer workers too). Incoming ones
+	// are waited for below, so nothing is applied after Stop returns.
 	t.connectionsMu.Lock()
+	t.stopped = true
 	for _, conn := range t.connections {
 		conn.close()
+	}
+	for _, ps := range t.streams {
+		ps.close()
+	}
+	for conn := range t.accepted {
+		conn.Close()
 	}
 	t.connectionsMu.Unlock()
 
@@ -220,18 +244,16 @@ func (t *Transport) RegisterHandler(msgType MessageType, handler MessageHandler)
 	t.handlers[msgType] = handler
 }
 
-// Send sends a message to a specific node
-func (t *Transport) Send(destination UUIDv7, msgType MessageType, payload interface{}) error {
-	// Serialize payload
+// newMessage encodes and signs a message. The destination is not part of the
+// signature, so one message can go to several peers.
+func (t *Transport) newMessage(msgType MessageType, payload interface{}) (*Message, error) {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(payload); err != nil {
-		return fmt.Errorf("failed to encode payload: %w", err)
+		return nil, fmt.Errorf("failed to encode payload: %w", err)
 	}
-
 	msg := &Message{
 		Type:      msgType,
 		From:      t.node.NodeID,
-		To:        destination,
 		Term:      t.node.CurrentTerm.Load(),
 		Timestamp: time.Now(),
 		Payload:   buf.Bytes(),
@@ -239,6 +261,16 @@ func (t *Transport) Send(destination UUIDv7, msgType MessageType, payload interf
 	if t.authKey != nil {
 		msg.Auth = messageMAC(t.authKey, msg)
 	}
+	return msg, nil
+}
+
+// Send sends a message to a specific node
+func (t *Transport) Send(destination UUIDv7, msgType MessageType, payload interface{}) error {
+	msg, err := t.newMessage(msgType, payload)
+	if err != nil {
+		return err
+	}
+	msg.To = destination
 
 	select {
 	case t.outgoing <- &outgoingMessage{destination: destination, message: msg}:
@@ -250,11 +282,12 @@ func (t *Transport) Send(destination UUIDv7, msgType MessageType, payload interf
 	}
 }
 
-// Broadcast sends a message to all known nodes
+// Broadcast sends a message to all known nodes, including those whose
+// connection is down: sending is what reconnects it.
 func (t *Transport) Broadcast(msgType MessageType, payload interface{}) error {
 	t.connectionsMu.RLock()
-	destinations := make([]UUIDv7, 0, len(t.connections))
-	for nodeID := range t.connections {
+	destinations := make([]UUIDv7, 0, len(t.addresses))
+	for nodeID := range t.addresses {
 		destinations = append(destinations, nodeID)
 	}
 	t.connectionsMu.RUnlock()
@@ -286,13 +319,28 @@ func (t *Transport) acceptLoop() {
 			}
 		}
 
+		t.connectionsMu.Lock()
+		if t.stopped {
+			t.connectionsMu.Unlock()
+			conn.Close()
+			return
+		}
+		t.accepted[conn] = struct{}{}
+		t.wg.Add(1)
+		t.connectionsMu.Unlock()
 		go t.handleConnection(conn)
 	}
 }
 
 // handleConnection handles an incoming connection
 func (t *Transport) handleConnection(conn net.Conn) {
-	defer conn.Close()
+	defer t.wg.Done()
+	defer func() {
+		conn.Close()
+		t.connectionsMu.Lock()
+		delete(t.accepted, conn)
+		t.connectionsMu.Unlock()
+	}()
 
 	decoder := gob.NewDecoder(conn)
 
@@ -320,6 +368,13 @@ func (t *Transport) handleConnection(conn net.Conn) {
 		t.node.MessagesReceived.Add(1)
 		t.node.BytesReceived.Add(uint64(len(msg.Payload)))
 
+		// Data is applied right here: while this goroutine is busy it does not
+		// read, so TCP slows the sender down and nothing has to be dropped.
+		if isDataMessage(msg.Type) {
+			t.processMessage(&msg)
+			continue
+		}
+
 		// Queue message for processing
 		select {
 		case t.incoming <- &msg:
@@ -342,9 +397,19 @@ func (t *Transport) sendLoop() {
 		case <-t.stopCh:
 			return
 		case out := <-t.outgoing:
-			nc, err := t.getConnection(out.destination)
-			if err != nil {
-				logger.Debug("No route to %s: %v", out.destination, err)
+			t.connectionsMu.RLock()
+			nc := t.connections[out.destination]
+			t.connectionsMu.RUnlock()
+			if nc == nil {
+				// Reconnect in the background, so a dead peer cannot delay
+				// heartbeats to the others; this message is lost.
+				t.wg.Add(1)
+				go func(id UUIDv7) {
+					defer t.wg.Done()
+					if _, err := t.getConnection(id); err != nil {
+						logger.Debug("No route to %s: %v", id, err)
+					}
+				}(out.destination)
 				continue
 			}
 			select {
@@ -417,7 +482,7 @@ func (t *Transport) getConnection(nodeID UUIDv7) (*nodeConnection, error) {
 	t.lastDial[nodeID] = time.Now()
 	t.connectionsMu.Unlock()
 
-	netConn, err := net.DialTimeout("tcp", addr, transportDialTimeout)
+	netConn, err := t.dial(addr)
 	if err != nil {
 		return nil, fmt.Errorf("reconnect to %s failed: %w", addr, err)
 	}
@@ -429,11 +494,23 @@ func (t *Transport) getConnection(nodeID UUIDv7) (*nodeConnection, error) {
 		netConn.Close()
 		return existing, nil
 	}
+	// The node may have been disconnected, or the transport stopped, meanwhile.
+	if _, known := t.addresses[nodeID]; !known || t.stopped {
+		t.connectionsMu.Unlock()
+		netConn.Close()
+		return nil, fmt.Errorf("node %s is no longer wanted", nodeID)
+	}
 	t.connections[nodeID] = nc
 	t.connectionsMu.Unlock()
 	go t.peerSendLoop(nodeID, nc)
 	logger.Info("Reconnected to node %s at %s", nodeID, addr)
 	return nc, nil
+}
+
+// dial opens a connection, giving up when the transport stops.
+func (t *Transport) dial(addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: transportDialTimeout}
+	return d.DialContext(t.dialCtx, "tcp", addr)
 }
 
 // processLoop processes incoming messages
@@ -505,7 +582,36 @@ func (t *Transport) ConnectToNode(nodeID UUIDv7, address string, port int) error
 func (t *Transport) DisconnectFromNode(nodeID UUIDv7) {
 	t.connectionsMu.Lock()
 	defer t.connectionsMu.Unlock()
+	t.disconnectLocked(nodeID)
+}
 
+// RetireAddress disconnects every other node id registered at nodeID's
+// address: a restarted node comes back under a new id, and JoinCluster uses a
+// temporary one for the seed. Left alone, the peer would get everything twice.
+func (t *Transport) RetireAddress(nodeID UUIDv7) []UUIDv7 {
+	t.connectionsMu.Lock()
+	defer t.connectionsMu.Unlock()
+	addr, known := t.addresses[nodeID]
+	if !known {
+		return nil
+	}
+	var retired []UUIDv7
+	for id, a := range t.addresses {
+		if a == addr && id != nodeID {
+			retired = append(retired, id)
+		}
+	}
+	for _, id := range retired {
+		t.disconnectLocked(id)
+	}
+	return retired
+}
+
+func (t *Transport) disconnectLocked(nodeID UUIDv7) {
+	if ps := t.streams[nodeID]; ps != nil {
+		ps.close()
+		delete(t.streams, nodeID)
+	}
 	if nc, exists := t.connections[nodeID]; exists {
 		nc.close() // stops the peer send worker and closes the socket
 		delete(t.connections, nodeID)

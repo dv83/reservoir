@@ -16,6 +16,8 @@ func (cm *ClusterManager) handleHeartbeat(msg *Message) error {
 		return fmt.Errorf("failed to decode heartbeat: %w", err)
 	}
 
+	cm.restorePeer(hb.NodeID)
+
 	// Hold RLock while accessing node to prevent use-after-free
 	cm.nodesMu.RLock()
 	node, exists := cm.nodes[hb.NodeID]
@@ -75,6 +77,32 @@ func (cm *ClusterManager) handleHeartbeat(msg *Message) error {
 	return nil
 }
 
+// restorePeer returns a peer removed after the node timeout to the membership,
+// now that it has been heard from again.
+func (cm *ClusterManager) restorePeer(id UUIDv7) {
+	cm.nodesMu.RLock()
+	_, isOffline := cm.offline[id]
+	cm.nodesMu.RUnlock()
+	if !isOffline {
+		return
+	}
+	cm.nodesMu.Lock()
+	node, isOffline := cm.offline[id]
+	if isOffline {
+		node.UpdateHeartbeat()
+		node.SetState(StateFollower)
+		delete(cm.offline, id)
+		cm.nodes[id] = node
+	}
+	cm.nodesMu.Unlock()
+	if isOffline {
+		logger.Info("Node %s is back online", id)
+		if cm.onNodeJoin != nil {
+			cm.onNodeJoin(node)
+		}
+	}
+}
+
 // currentLeaderID returns the currently-recorded leader node ID, if any.
 func (cm *ClusterManager) currentLeaderID() (UUIDv7, bool) {
 	v := cm.localNode.LeaderID.Load()
@@ -121,9 +149,7 @@ func (cm *ClusterManager) handleJoinRequest(msg *Message) error {
 	}
 
 	// Add to node registry
-	cm.nodesMu.Lock()
-	cm.nodes[req.NodeID] = newNode
-	cm.nodesMu.Unlock()
+	cm.addPeer(newNode)
 
 	// Send current cluster state - include all nodes including local node
 	nodes := make([]NodeInfo, 0)
@@ -218,9 +244,7 @@ func (cm *ClusterManager) handleJoinResponse(msg *Message) error {
 			continue
 		}
 
-		cm.nodesMu.Lock()
-		cm.nodes[nodeInfo.NodeID] = node
-		cm.nodesMu.Unlock()
+		cm.addPeer(node)
 	}
 
 	return nil
@@ -390,9 +414,7 @@ func (cm *ClusterManager) handleNodeUpdate(msg *Message) error {
 			logger.Warning("Failed to connect to updated node %s: %v", update.Node.NodeID, err)
 		} else {
 			// Add to node registry
-			cm.nodesMu.Lock()
-			cm.nodes[update.Node.NodeID] = node
-			cm.nodesMu.Unlock()
+			cm.addPeer(node)
 
 			logger.Info("Added node %s to cluster via broadcast update", update.Node.NodeID)
 		}
@@ -400,6 +422,7 @@ func (cm *ClusterManager) handleNodeUpdate(msg *Message) error {
 		// Node left - remove it from our node list
 		cm.nodesMu.Lock()
 		delete(cm.nodes, update.Node.NodeID)
+		delete(cm.offline, update.Node.NodeID)
 		cm.nodesMu.Unlock()
 
 		// Disconnect from node

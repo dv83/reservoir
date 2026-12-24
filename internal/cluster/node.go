@@ -167,9 +167,7 @@ func (n *Node) UpdateVectorClock(nodeID UUIDv7, clock uint64) {
 	if n.OptimizedVectorClock != nil {
 		// Use optimized vector clock for new updates (non-blocking)
 		n.OptimizedVectorClock.UpdateRemoteClock(nodeID.ToBytes(), clock)
-	} else {
-		logger.Warning("OptimizedVectorClock is nil for node %s, falling back to legacy clock", n.NodeID)
-	}
+	} // else: a peer's bookkeeping node, which has none by design
 
 	// Keep legacy vector clock updated for backward compatibility
 	// TODO: Remove this once all code is migrated

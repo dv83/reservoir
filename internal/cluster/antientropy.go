@@ -41,8 +41,10 @@ func (cm *ClusterManager) antiEntropyLoop() {
 				continue
 			}
 			req := SyncRequest{NodeID: cm.localNode.NodeID, ShardIdx: shardIdx % n}
-			if err := cm.transport.Send(peer, MsgSyncRequest, req); err != nil {
-				logger.Debug("anti-entropy: failed to request digest from %s: %v", peer, err)
+			ps := cm.transport.stream(peer)
+			msg, err := cm.transport.newMessage(MsgSyncRequest, req)
+			if err != nil || ps == nil || !ps.trySend(msg) {
+				logger.Debug("anti-entropy: could not request a digest from %s", peer)
 			} else {
 				cm.aeRounds.Add(1)
 			}
@@ -69,22 +71,36 @@ func (cm *ClusterManager) randomPeer() (UUIDv7, bool) {
 	return UUIDv7{}, false
 }
 
-// handleSyncRequest responds with the local LWW digest of the requested shard.
+// handleSyncRequest has the requester's stream send it the shard's digest. It
+// only marks the shard: a handler that waited to send could deadlock with the
+// peer doing the same.
 func (cm *ClusterManager) handleSyncRequest(msg *Message) error {
 	var req SyncRequest
 	if err := gob.NewDecoder(bytes.NewReader(msg.Payload)).Decode(&req); err != nil {
 		return fmt.Errorf("failed to decode sync request: %w", err)
 	}
-	if cm.replicationHandler == nil {
-		return nil
+	if ps := cm.transport.stream(req.NodeID); ps != nil {
+		ps.requestShard(req.ShardIdx)
 	}
+	return nil
+}
+
+// shardCount and shardDigest implement digestSource for the peer streams.
+func (cm *ClusterManager) shardCount() int {
+	if cm.replicationHandler == nil {
+		return 0
+	}
+	return cm.replicationHandler.ShardCount()
+}
+
+func (cm *ClusterManager) shardDigest(shardIdx int) (*Message, error) {
 	resp := SyncResponse{
 		NodeID:   cm.localNode.NodeID,
-		ShardIdx: req.ShardIdx,
-		Entries:  cm.replicationHandler.LocalDigest(req.ShardIdx),
+		ShardIdx: shardIdx,
+		Entries:  cm.replicationHandler.LocalDigest(shardIdx),
 	}
 	cm.aeDigestsServed.Add(1)
-	return cm.transport.Send(req.NodeID, MsgSyncResponse, resp)
+	return cm.transport.newMessage(MsgSyncResponse, resp)
 }
 
 // handleSyncResponse reconciles the peer's digest into the local store. Each

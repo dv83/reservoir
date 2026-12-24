@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,10 +26,6 @@ const (
 	// Replication constants
 	ReplicationBatchSize = 100
 	ReplicationInterval  = 50 * time.Millisecond
-
-	// Failed events cleanup constants
-	MaxFailedEventAge  = 1 * time.Hour // Remove failed events older than this
-	MaxFailedEventsMap = 10000         // Maximum number of failed events to track
 )
 
 // ClusterManager manages the cluster state and operations
@@ -37,7 +34,10 @@ type ClusterManager struct {
 	transport *Transport
 
 	// Node registry
-	nodes   map[UUIDv7]*Node
+	nodes map[UUIDv7]*Node
+	// offline holds peers removed after the node timeout; a heartbeat from
+	// one brings it back.
+	offline map[UUIDv7]*Node
 	nodesMu sync.RWMutex
 
 	// Election state
@@ -73,13 +73,6 @@ type ClusterManager struct {
 	// Replication queue (inspired by DragonflyDB's approach)
 	replicationQueue   chan ReplicationEvent
 	replicationHandler ReplicationHandler
-
-	// Reliable replication with overflow protection
-	persistentQueue   *PersistentReplicationQueue
-	failedEvents      map[string]*FailedReplicationEvent
-	failedEventsMu    sync.RWMutex
-	retryQueue        chan *FailedReplicationEvent
-	droppedEventCount atomic.Uint64
 
 	// Anti-entropy observability counters.
 	aeRounds         atomic.Uint64 // digest requests this node initiated
@@ -128,31 +121,6 @@ func (cm *ClusterManager) NextStamp() (physical int64, logical uint32, origin ui
 // PN-counter CRDT.
 func (cm *ClusterManager) Origin() uint64 { return cm.origin }
 
-// FailedReplicationEvent represents a failed replication attempt with retry logic.
-//
-// A single event is shared between the replication goroutine (which records new
-// failures via trackReplicationFailure) and the retry goroutine (which reschedules
-// and prunes it). All of its mutable fields — FailedNodes, LastAttempt, NextRetry,
-// TotalFailures — must be accessed under mu. mu is never held together with
-// ClusterManager.failedEventsMu, to avoid lock-ordering deadlocks.
-type FailedReplicationEvent struct {
-	mu            sync.Mutex
-	Event         ReplicationEvent
-	FailedNodes   map[UUIDv7]int // Node ID -> failure count
-	LastAttempt   time.Time
-	NextRetry     time.Time
-	TotalFailures int
-	MaxRetries    int
-}
-
-// PersistentReplicationQueue provides persistent storage for critical replication events
-type PersistentReplicationQueue struct {
-	events []ReplicationEvent
-	mutex  sync.RWMutex
-	// In a real implementation, this would use a persistent storage like file/database
-	// For now, keeping it in memory with eventual consistency guarantees
-}
-
 // NewClusterManager creates a new cluster manager
 func NewClusterManager(address string, port int, clusterID UUIDv7) *ClusterManager {
 	localNode := NewNode(address, port, clusterID)
@@ -162,9 +130,8 @@ func NewClusterManager(address string, port int, clusterID UUIDv7) *ClusterManag
 		localNode:        localNode,
 		transport:        transport,
 		nodes:            make(map[UUIDv7]*Node),
+		offline:          make(map[UUIDv7]*Node),
 		replicationQueue: make(chan ReplicationEvent, 50000), // 5x larger buffer
-		failedEvents:     make(map[string]*FailedReplicationEvent),
-		retryQueue:       make(chan *FailedReplicationEvent, 10000),
 		cachedTime:       types.NewCachedTimestamp(),
 		voters:           make(map[UUIDv7]struct{}),
 		hlc:              types.NewHLC(),
@@ -176,6 +143,7 @@ func NewClusterManager(address string, port int, clusterID UUIDv7) *ClusterManag
 
 	// Register message handlers
 	cm.registerHandlers()
+	transport.digests = cm
 
 	// Initialize election timeout
 	cm.resetElectionTimer()
@@ -277,20 +245,12 @@ func (cm *ClusterManager) Start() error {
 		return fmt.Errorf("failed to start transport: %w", err)
 	}
 
-	// Initialize persistent queue for critical event recovery
-	cm.persistentQueue = NewPersistentReplicationQueue()
-	if err := cm.persistentQueue.Init(); err != nil {
-		logger.Warning("Failed to initialize persistent queue: %v", err)
-	}
-
 	// Start background goroutines
-	cm.wg.Add(7) // heartbeat, election, health, replication, retry, reconciliation, anti-entropy
+	cm.wg.Add(5) // heartbeat, election, health, replication, anti-entropy
 	go cm.heartbeatLoop()
 	go cm.electionLoop()
 	go cm.healthCheckLoop()
 	go cm.replicationLoop()
-	go cm.retryLoop()
-	go cm.reconciliationLoop()
 	go cm.antiEntropyLoop()
 
 	logger.Info("Cluster manager started: NodeID=%s, ClusterID=%s",
@@ -310,16 +270,6 @@ func (cm *ClusterManager) Stop() {
 	}
 	if cm.localNode.OptimizedVectorClock != nil {
 		cm.localNode.OptimizedVectorClock.Stop()
-	}
-
-	// NOTE: deliberately do NOT close(cm.retryQueue). Multiple goroutines send
-	// on it (trackReplicationFailure, handleFailedReplication, processRetryQueue);
-	// closing it before wg.Wait() would panic on a concurrent send and could feed
-	// a nil event into retryLoop. Loops exit via stopCh; the channel is GC'd.
-
-	// Stop persistent queue
-	if cm.persistentQueue != nil {
-		cm.persistentQueue.Close()
 	}
 
 	cm.wg.Wait()
@@ -550,6 +500,7 @@ func (cm *ClusterManager) checkNodeHealth() {
 
 				// Remove from active nodes
 				delete(cm.nodes, nodeID)
+				cm.offline[nodeID] = node
 
 				// Call callback
 				if cm.onNodeLeave != nil {
@@ -592,86 +543,29 @@ func (cm *ClusterManager) replicationLoop() {
 	}
 }
 
-// sendReplicationBatch sends a batch of replication events with failure tracking
+// sendReplicationBatch hands a batch to every peer's stream, waiting for peers
+// that are behind. While it waits the event queue fills and writers block in
+// queueReplication, which is what matches the write rate to the peers.
 func (cm *ClusterManager) sendReplicationBatch(batch []ReplicationEvent) {
-	if len(batch) == 0 {
-		return
-	}
-
-	push := ReplicationPush{
-		NodeID: cm.localNode.NodeID,
-		Events: batch,
-	}
-
-	// Try to broadcast to all nodes
-	if err := cm.transport.Broadcast(MsgReplicationPush, push); err != nil {
-		logger.Warning("Broadcast replication batch failed, tracking individual failures: %v", err)
-
-		// If broadcast fails, try to send to individual nodes and track failures
-		cm.sendBatchToIndividualNodes(batch, push)
+	push := ReplicationPush{NodeID: cm.localNode.NodeID, Events: batch}
+	if err := cm.transport.BroadcastData(MsgReplicationPush, push, len(batch)); err != nil {
+		logger.Error("Failed to encode a replication batch: %v", err)
 	}
 }
 
-// sendBatchToIndividualNodes sends batch to individual nodes and tracks failures
-func (cm *ClusterManager) sendBatchToIndividualNodes(batch []ReplicationEvent, push ReplicationPush) {
-	// Collect failures while holding nodesMu, then process them after releasing
-	type failure struct {
-		event  ReplicationEvent
-		nodeID UUIDv7
-		err    error
+// addPeer registers a peer that ConnectToNode has connected to and opens its
+// data stream, which starts by sending it the state of every shard.
+func (cm *ClusterManager) addPeer(node *Node) {
+	retired := cm.transport.RetireAddress(node.NodeID)
+	cm.nodesMu.Lock()
+	for _, id := range retired {
+		delete(cm.nodes, id)
+		delete(cm.offline, id)
 	}
-	var failures []failure
-
-	cm.nodesMu.RLock()
-	for _, node := range cm.nodes {
-		if err := cm.transport.Send(node.NodeID, MsgReplicationPush, push); err != nil {
-			for _, event := range batch {
-				failures = append(failures, failure{event, node.NodeID, err})
-			}
-		}
-	}
-	cm.nodesMu.RUnlock()
-
-	// Now track failures without holding nodesMu (prevents deadlock)
-	for _, f := range failures {
-		cm.trackReplicationFailure(f.event, f.nodeID, f.err)
-	}
-}
-
-// trackReplicationFailure tracks a replication failure for retry
-func (cm *ClusterManager) trackReplicationFailure(event ReplicationEvent, nodeID UUIDv7, err error) {
-	logger.Warning("Replication failed for event %s to node %s: %v", event.EventID, nodeID, err)
-
-	// Map insertion under failedEventsMu; per-event field mutation under the
-	// event's own lock. The two locks are never held simultaneously.
-	cm.failedEventsMu.Lock()
-	failedEvent, exists := cm.failedEvents[event.EventID]
-	if !exists {
-		failedEvent = &FailedReplicationEvent{
-			Event:         event,
-			FailedNodes:   make(map[UUIDv7]int),
-			LastAttempt:   time.Now(),
-			NextRetry:     time.Now().Add(2 * time.Second), // Initial retry in 2 seconds
-			TotalFailures: 0,
-			MaxRetries:    10, // Configurable max retries
-		}
-		cm.failedEvents[event.EventID] = failedEvent
-	}
-	cm.failedEventsMu.Unlock()
-
-	failedEvent.mu.Lock()
-	failedEvent.FailedNodes[nodeID]++
-	failedEvent.TotalFailures++
-	failedEvent.mu.Unlock()
-
-	// Schedule for retry
-	select {
-	case cm.retryQueue <- failedEvent:
-		// Successfully queued for retry
-	default:
-		// Retry queue full - will be picked up by periodic retry processor
-		logger.Warning("Retry queue full, failed event will be retried in next cycle")
-	}
+	delete(cm.offline, node.NodeID)
+	cm.nodes[node.NodeID] = node
+	cm.nodesMu.Unlock()
+	cm.transport.OpenStream(node.NodeID)
 }
 
 // QueueReplicationLWW queues a write carrying a pre-generated last-write-wins
@@ -681,7 +575,9 @@ func (cm *ClusterManager) QueueReplicationLWW(op string, key string, value []byt
 	cm.queueReplication(op, key, value, physical, logical, origin)
 }
 
-// QueueReplication queues a replication event with reliable delivery guarantees
+// QueueReplication queues a replication event. It blocks while the queue is
+// full, i.e. while peers are behind; the wait is bounded (see peerStream.send).
+// Call it without holding store locks.
 func (cm *ClusterManager) QueueReplication(op string, key string, value []byte) {
 	cm.queueReplication(op, key, value, 0, 0, 0)
 }
@@ -719,40 +615,9 @@ func (cm *ClusterManager) queueReplication(op string, key string, value []byte, 
 		HLCOrigin:   hlcO,
 	}
 
-	// Try fast path first (non-blocking)
 	select {
 	case cm.replicationQueue <- event:
-		// Successfully queued via fast path
-		return
-	default:
-		// Queue full - use overflow protection with persistence
-	}
-
-	// Overflow protection: Try with brief retry and persistence fallback
-	for attempt := 0; attempt < 3; attempt++ {
-		select {
-		case cm.replicationQueue <- event:
-			// Successfully queued after retry
-			return
-		default:
-			if attempt < 2 {
-				// Brief backoff for hot path optimization
-				time.Sleep(time.Microsecond * time.Duration(1<<attempt)) // 1μs, 2μs
-				continue
-			}
-		}
-	}
-
-	// All attempts failed - persist event for eventual delivery
-	cm.droppedEventCount.Add(1)
-	if cm.persistentQueue != nil {
-		if err := cm.persistentQueue.Add(event); err != nil {
-			logger.Error("Failed to persist critical replication event: %v", err)
-		} else {
-			logger.Warning("Replication queue full, event persisted for eventual delivery: EventID=%s", eventID)
-		}
-	} else {
-		logger.Error("Replication queue full and no persistent queue available - CRITICAL DATA LOSS RISK: EventID=%s", eventID)
+	case <-cm.stopCh:
 	}
 }
 
@@ -819,46 +684,21 @@ func (cm *ClusterManager) SetReplicationHandler(handler ReplicationHandler) {
 
 // GetReplicationStats returns statistics about replication health
 func (cm *ClusterManager) GetReplicationStats() ReplicationStats {
-	cm.failedEventsMu.RLock()
-	failedEventCount := len(cm.failedEvents)
-
-	// Count total failed nodes across all events. FailedNodes is mutated under
-	// each event's own lock, so guard the read with it.
-	totalFailedNodes := 0
-	for _, failedEvent := range cm.failedEvents {
-		failedEvent.mu.Lock()
-		totalFailedNodes += len(failedEvent.FailedNodes)
-		failedEvent.mu.Unlock()
+	stats := ReplicationStats{
+		QueueSize:     len(cm.replicationQueue),
+		QueueCapacity: cap(cm.replicationQueue),
+		Peers:         []PeerReplicationStats{},
 	}
-	cm.failedEventsMu.RUnlock()
-
-	var persistentEventCount int
-	if cm.persistentQueue != nil {
-		pending := cm.persistentQueue.GetPending()
-		persistentEventCount = len(pending)
-	}
-
-	// Get queue sizes
-	replicationQueueSize := len(cm.replicationQueue)
-	retryQueueSize := len(cm.retryQueue)
-
-	// Get vector clock dropped count
-	var vectorClockDropped uint64
 	if cm.localNode.OptimizedVectorClock != nil {
-		vectorClockDropped = cm.localNode.OptimizedVectorClock.GetDroppedCount()
+		stats.VectorClockDropped = cm.localNode.OptimizedVectorClock.GetDroppedCount()
 	}
-
-	return ReplicationStats{
-		QueueSize:            replicationQueueSize,
-		RetryQueueSize:       retryQueueSize,
-		FailedEventCount:     failedEventCount,
-		TotalFailedNodes:     totalFailedNodes,
-		PersistentEventCount: persistentEventCount,
-		DroppedEventCount:    cm.droppedEventCount.Load(),
-		VectorClockDropped:   vectorClockDropped,
-		QueueCapacity:        cap(cm.replicationQueue),
-		RetryQueueCapacity:   cap(cm.retryQueue),
+	for _, ps := range cm.transport.allStreams() {
+		p := ps.stats()
+		stats.DroppedEventCount += p.SkippedEvents
+		stats.Peers = append(stats.Peers, p)
 	}
+	sort.Slice(stats.Peers, func(i, j int) bool { return stats.Peers[i].Address < stats.Peers[j].Address })
+	return stats
 }
 
 // AntiEntropyStats reports background reconciliation activity: how many digest
@@ -883,15 +723,13 @@ func (cm *ClusterManager) GetAntiEntropyStats() AntiEntropyStats {
 
 // ReplicationStats contains statistics about replication health
 type ReplicationStats struct {
-	QueueSize            int    `json:"queue_size"`
-	RetryQueueSize       int    `json:"retry_queue_size"`
-	FailedEventCount     int    `json:"failed_event_count"`
-	TotalFailedNodes     int    `json:"total_failed_nodes"`
-	PersistentEventCount int    `json:"persistent_event_count"`
-	DroppedEventCount    uint64 `json:"dropped_event_count"`
-	VectorClockDropped   uint64 `json:"vector_clock_dropped"`
-	QueueCapacity        int    `json:"queue_capacity"`
-	RetryQueueCapacity   int    `json:"retry_queue_capacity"`
+	QueueSize     int `json:"queue_size"`
+	QueueCapacity int `json:"queue_capacity"`
+	// DroppedEventCount is how many events were not sent to a lagging peer,
+	// summed over peers; a full resync replaces them.
+	DroppedEventCount  uint64                 `json:"dropped_event_count"`
+	VectorClockDropped uint64                 `json:"vector_clock_dropped"`
+	Peers              []PeerReplicationStats `json:"peers"`
 }
 
 // Message structures
@@ -940,357 +778,6 @@ type NodeUpdate struct {
 	Term   uint64   `json:"term"`
 }
 
-// NewPersistentReplicationQueue creates a new persistent replication queue
-func NewPersistentReplicationQueue() *PersistentReplicationQueue {
-	return &PersistentReplicationQueue{
-		events: make([]ReplicationEvent, 0, 1000),
-	}
-}
-
-// Init initializes the persistent queue
-func (pq *PersistentReplicationQueue) Init() error {
-	// In a real implementation, this would initialize persistent storage
-	// For now, we use in-memory storage with recovery capabilities
-	return nil
-}
-
-// Add adds an event to the persistent queue
-func (pq *PersistentReplicationQueue) Add(event ReplicationEvent) error {
-	pq.mutex.Lock()
-	defer pq.mutex.Unlock()
-
-	// Prevent unbounded growth - keep only last 10000 events
-	if len(pq.events) >= 10000 {
-		// Remove oldest 1000 events to make room
-		copy(pq.events, pq.events[1000:])
-		pq.events = pq.events[:len(pq.events)-1000]
-	}
-
-	pq.events = append(pq.events, event)
-	return nil
-}
-
-// GetPending returns all pending events for reconciliation
-func (pq *PersistentReplicationQueue) GetPending() []ReplicationEvent {
-	pq.mutex.RLock()
-	defer pq.mutex.RUnlock()
-
-	if len(pq.events) == 0 {
-		return nil
-	}
-
-	// Return a copy of all events
-	pending := make([]ReplicationEvent, len(pq.events))
-	copy(pending, pq.events)
-	return pending
-}
-
-// Remove removes events that have been successfully processed
-// Uses in-place filtering to avoid allocation
-func (pq *PersistentReplicationQueue) Remove(eventIDs []string) {
-	if len(eventIDs) == 0 {
-		return
-	}
-
-	pq.mutex.Lock()
-	defer pq.mutex.Unlock()
-
-	// Create a map for O(1) lookup
-	toRemove := make(map[string]struct{}, len(eventIDs))
-	for _, id := range eventIDs {
-		toRemove[id] = struct{}{}
-	}
-
-	// In-place filtering (avoids allocation)
-	writeIdx := 0
-	for _, event := range pq.events {
-		if _, shouldRemove := toRemove[event.EventID]; !shouldRemove {
-			pq.events[writeIdx] = event
-			writeIdx++
-		}
-	}
-	pq.events = pq.events[:writeIdx]
-}
-
-// Close closes the persistent queue
-func (pq *PersistentReplicationQueue) Close() {
-	// In a real implementation, this would close persistent storage connections
-}
-
-// retryLoop handles failed replication event retries with exponential backoff
-func (cm *ClusterManager) retryLoop() {
-	defer cm.wg.Done()
-
-	ticker := time.NewTicker(5 * time.Second) // Check for retries every 5 seconds
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-cm.stopCh:
-			return
-
-		case failedEvent := <-cm.retryQueue:
-			cm.handleFailedReplication(failedEvent)
-
-		case <-ticker.C:
-			cm.processRetryQueue()
-		}
-	}
-}
-
-// reconciliationLoop periodically reconciles persistent queue with active replication
-func (cm *ClusterManager) reconciliationLoop() {
-	defer cm.wg.Done()
-
-	ticker := time.NewTicker(30 * time.Second) // Reconcile every 30 seconds
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-cm.stopCh:
-			return
-
-		case <-ticker.C:
-			cm.cleanupStaleFailedEvents()
-			cm.performReconciliation()
-		}
-	}
-}
-
-// cleanupStaleFailedEvents removes old failed events to prevent memory leaks
-func (cm *ClusterManager) cleanupStaleFailedEvents() {
-	cm.failedEventsMu.Lock()
-	defer cm.failedEventsMu.Unlock()
-
-	now := time.Now()
-	staleCount := 0
-
-	// Remove events older than MaxFailedEventAge
-	for eventID, failedEvent := range cm.failedEvents {
-		if now.Sub(failedEvent.LastAttempt) > MaxFailedEventAge {
-			// Persist before deleting to prevent data loss
-			if cm.persistentQueue != nil {
-				cm.persistentQueue.Add(failedEvent.Event)
-			}
-			cm.droppedEventCount.Add(1)
-			delete(cm.failedEvents, eventID)
-			staleCount++
-		}
-	}
-
-	// If map is still too large, remove oldest events
-	if len(cm.failedEvents) > MaxFailedEventsMap {
-		// Find and remove the oldest events
-		removeCount := len(cm.failedEvents) - MaxFailedEventsMap
-		type eventAge struct {
-			id  string
-			age time.Time
-		}
-		events := make([]eventAge, 0, len(cm.failedEvents))
-		for id, fe := range cm.failedEvents {
-			events = append(events, eventAge{id, fe.LastAttempt})
-		}
-		// Sort by age (oldest first) - simple bubble for small counts
-		for i := 0; i < removeCount && i < len(events); i++ {
-			for j := i + 1; j < len(events); j++ {
-				if events[j].age.Before(events[i].age) {
-					events[i], events[j] = events[j], events[i]
-				}
-			}
-			// Persist before deleting to prevent data loss
-			if cm.persistentQueue != nil {
-				if fe, ok := cm.failedEvents[events[i].id]; ok {
-					cm.persistentQueue.Add(fe.Event)
-				}
-			}
-			cm.droppedEventCount.Add(1)
-			delete(cm.failedEvents, events[i].id)
-			staleCount++
-		}
-	}
-
-	if staleCount > 0 {
-		logger.Info("Cleaned up %d stale failed replication events", staleCount)
-	}
-}
-
-// handleFailedReplication processes a failed replication event
-func (cm *ClusterManager) handleFailedReplication(failedEvent *FailedReplicationEvent) {
-	// Check if it's time to retry
-	failedEvent.mu.Lock()
-	notReady := time.Now().Before(failedEvent.NextRetry)
-	failedEvent.mu.Unlock()
-	if notReady {
-		// Not ready for retry yet, put it back in the queue for later
-		select {
-		case cm.retryQueue <- failedEvent:
-		default:
-			// Retry queue full, skip this attempt
-			logger.Warning("Retry queue full, skipping retry for event %s", failedEvent.Event.EventID)
-		}
-		return
-	}
-
-	// Attempt to resend the event
-	if cm.attemptEventRetry(failedEvent) {
-		// Success - remove from failed events
-		cm.failedEventsMu.Lock()
-		delete(cm.failedEvents, failedEvent.Event.EventID)
-		cm.failedEventsMu.Unlock()
-		logger.Info("Successfully retried replication event: %s", failedEvent.Event.EventID)
-		return
-	}
-
-	// Failed again - update retry schedule under the event lock.
-	failedEvent.mu.Lock()
-	failedEvent.TotalFailures++
-	failedEvent.LastAttempt = time.Now()
-	exceeded := failedEvent.TotalFailures >= failedEvent.MaxRetries
-	if !exceeded {
-		backoffDuration := time.Duration(1<<failedEvent.TotalFailures) * time.Second
-		if backoffDuration > 5*time.Minute {
-			backoffDuration = 5 * time.Minute // Cap at 5 minutes
-		}
-		failedEvent.NextRetry = time.Now().Add(backoffDuration)
-	}
-	failedEvent.mu.Unlock()
-
-	if exceeded {
-		// Max retries exceeded - log critical error and persist for manual intervention
-		logger.Error("CRITICAL: Max retries exceeded for replication event %s, requiring manual intervention", failedEvent.Event.EventID)
-		if cm.persistentQueue != nil {
-			cm.persistentQueue.Add(failedEvent.Event)
-		}
-		cm.failedEventsMu.Lock()
-		delete(cm.failedEvents, failedEvent.Event.EventID)
-		cm.failedEventsMu.Unlock()
-		return
-	}
-
-	// Put back in retry queue
-	select {
-	case cm.retryQueue <- failedEvent:
-	default:
-		logger.Warning("Retry queue full, failed event will be retried in next reconciliation cycle")
-	}
-}
-
-// attemptEventRetry attempts to retry a failed replication event
-func (cm *ClusterManager) attemptEventRetry(failedEvent *FailedReplicationEvent) bool {
-	// Try to queue the event again
-	select {
-	case cm.replicationQueue <- failedEvent.Event:
-		return true
-	default:
-		// Queue still full - try direct send to specific failed nodes
-		return cm.directRetryToFailedNodes(failedEvent)
-	}
-}
-
-// directRetryToFailedNodes directly retries sending to specific failed nodes
-func (cm *ClusterManager) directRetryToFailedNodes(failedEvent *FailedReplicationEvent) bool {
-	// Create a replication push with just this event
-	push := ReplicationPush{
-		NodeID: cm.localNode.NodeID,
-		Events: []ReplicationEvent{failedEvent.Event},
-	}
-
-	// Snapshot the failed-node set under the event lock, then perform the
-	// network sends without holding any lock, then remove the reached nodes.
-	failedEvent.mu.Lock()
-	nodes := make([]UUIDv7, 0, len(failedEvent.FailedNodes))
-	for nodeID := range failedEvent.FailedNodes {
-		nodes = append(nodes, nodeID)
-	}
-	failedEvent.mu.Unlock()
-
-	successCount := 0
-	for _, nodeID := range nodes {
-		if err := cm.transport.Send(nodeID, MsgReplicationPush, push); err != nil {
-			logger.Warning("Direct retry failed for node %s: %v", nodeID, err)
-		} else {
-			successCount++
-			failedEvent.mu.Lock()
-			delete(failedEvent.FailedNodes, nodeID)
-			failedEvent.mu.Unlock()
-		}
-	}
-
-	failedEvent.mu.Lock()
-	remaining := len(failedEvent.FailedNodes)
-	failedEvent.mu.Unlock()
-
-	// Consider it successful if we reached all previously failed nodes.
-	return successCount > 0 && remaining == 0
-}
-
-// processRetryQueue processes all pending retries
-func (cm *ClusterManager) processRetryQueue() {
-	cm.failedEventsMu.RLock()
-	candidates := make([]*FailedReplicationEvent, 0, len(cm.failedEvents))
-	for _, failedEvent := range cm.failedEvents {
-		candidates = append(candidates, failedEvent)
-	}
-	cm.failedEventsMu.RUnlock()
-
-	now := time.Now()
-	pendingRetries := make([]*FailedReplicationEvent, 0, len(candidates))
-	for _, failedEvent := range candidates {
-		failedEvent.mu.Lock()
-		due := now.After(failedEvent.NextRetry)
-		failedEvent.mu.Unlock()
-		if due {
-			pendingRetries = append(pendingRetries, failedEvent)
-		}
-	}
-
-	// Process pending retries
-	for _, failedEvent := range pendingRetries {
-		select {
-		case cm.retryQueue <- failedEvent:
-		default:
-			// Retry queue full; stop enqueuing and let the next cycle continue.
-			// (A bare `break` here would only break the select, not the loop.)
-			return
-		}
-	}
-}
-
-// performReconciliation reconciles persistent queue with current cluster state
-func (cm *ClusterManager) performReconciliation() {
-	if cm.persistentQueue == nil {
-		return
-	}
-
-	// Get pending events from persistent storage
-	pendingEvents := cm.persistentQueue.GetPending()
-	if len(pendingEvents) == 0 {
-		return
-	}
-
-	logger.Info("Starting reconciliation with %d pending persistent events", len(pendingEvents))
-
-	successfulEvents := make([]string, 0, len(pendingEvents))
-
-	// Try to re-queue persistent events
-	for _, event := range pendingEvents {
-		select {
-		case cm.replicationQueue <- event:
-			successfulEvents = append(successfulEvents, event.EventID)
-		default:
-			// Queue still full, try next reconciliation cycle
-			continue
-		}
-	}
-
-	// Remove successfully re-queued events from persistent storage
-	if len(successfulEvents) > 0 {
-		cm.persistentQueue.Remove(successfulEvents)
-		logger.Info("Reconciliation completed: %d events re-queued, %d remaining",
-			len(successfulEvents), len(pendingEvents)-len(successfulEvents))
-	}
-}
-
 // broadcastNodeUpdate broadcasts information about a new or removed node to all cluster members
 func (cm *ClusterManager) broadcastNodeUpdate(node *Node, joined bool) {
 	// Create node update message
@@ -1334,6 +821,4 @@ func init() {
 	gob.Register(ReplicationPush{})
 	gob.Register(ReplicationEvent{})
 	gob.Register(NodeUpdate{})
-	gob.Register(FailedReplicationEvent{})
-	gob.Register(ReplicationStats{})
 }
