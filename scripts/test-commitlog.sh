@@ -41,7 +41,7 @@ mkdir -p "$COMMIT_LOG_DIR"
 
 # Start server with commit log enabled
 log "Starting Reservoir with commit log enabled..."
-./reservoir --port=$PORT --log-level=info --monitoring-enabled \
+./reservoir --port=$PORT --log-level=info \
     --commit-log-enabled --commit-log-dir="$COMMIT_LOG_DIR" &
 SERVER_PID=$!
 
@@ -102,7 +102,7 @@ sleep 1
 
 # Restart server - should recover from commit log
 log "Restarting server to test recovery..."
-./reservoir --port=$PORT --log-level=info --monitoring-enabled \
+./reservoir --port=$PORT --log-level=info \
     --commit-log-enabled --commit-log-dir="$COMMIT_LOG_DIR" &
 NEW_SERVER_PID=$!
 

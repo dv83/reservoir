@@ -287,7 +287,7 @@ if [ "$TEST_FAILOVER" = "true" ] && [ $CLUSTER_SIZE -gt 1 ]; then
 
         ARGS="--port $redis_port"
         ARGS="$ARGS --log-level info"
-        ARGS="$ARGS --monitoring-enabled --monitoring-addr :$monitoring_port"
+        ARGS="$ARGS --ui-port=:$monitoring_port"
         ARGS="$ARGS --cluster-enabled"
         ARGS="$ARGS --cluster-node-addr 127.0.0.1"
         ARGS="$ARGS --cluster-node-port $cluster_port"

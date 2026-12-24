@@ -53,7 +53,7 @@ go build -o reservoir ./cmd/reservoir
 ./reservoir --port 6379 --log-level=debug
 
 # Manual run (production)
-./reservoir --port 6379 --log-level=warning --monitoring-enabled
+./reservoir --port 6379 --log-level=warning
 
 # Manual run (high-load testing - increased rate limit)
 ./reservoir --port 6379 --log-level=info --connection-rate-limit=5000
@@ -102,7 +102,7 @@ log, which rebuilds the value files on every start.
 
 ```bash
 ./reservoir --commit-log-enabled --tiering-enabled --max-memory=1073741824 \
-  --tiering-dir=./data/values --monitoring-enabled
+  --tiering-dir=./data/values
 curl http://localhost:8080/api/tier   # budget, cold keys/bytes, spills, cold reads, GC
 ```
 
@@ -114,7 +114,7 @@ replaces the commit log and tiering (both are refused with it). Spec:
 `openspec/specs/lsm-storage/spec.md`.
 
 ```bash
-./reservoir --storage=lsm --lsm-dir=./data/lsm --max-memory=1073741824 --monitoring-enabled
+./reservoir --storage=lsm --lsm-dir=./data/lsm --max-memory=1073741824
 ./reservoir --storage=lsm --lsm-sync-writes   # fsync every write instead of every 100ms
 curl http://localhost:8080/api/lsm            # cache, evictions, key filter, engine stats
 scripts/lsm-bench.sh lsm 7403 --storage=lsm --lsm-dir=lsm --max-memory=67108864
@@ -181,13 +181,13 @@ Reservoir supports multi-master clustering with automatic leader election, heart
 CID=$(uuidgen | tr '[:upper:]' '[:lower:]')
 
 # Start first node (creates new cluster)
-./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7379 --port=6379 --monitoring-enabled
+./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7379 --port=6379
 
 # Start second node (joins existing cluster)
-./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7380 --cluster-seed-nodes=127.0.0.1:7379 --port=6380 --monitoring-enabled --monitoring-addr=:8081
+./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7380 --cluster-seed-nodes=127.0.0.1:7379 --port=6380 --ui-port=:8081
 
 # Start third node (joins existing cluster)
-./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7381 --cluster-seed-nodes=127.0.0.1:7379 --port=6381 --monitoring-enabled --monitoring-addr=:8082
+./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7381 --cluster-seed-nodes=127.0.0.1:7379 --port=6381 --ui-port=:8082
 ```
 
 #### Testing Cluster Replication
