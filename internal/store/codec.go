@@ -250,9 +250,8 @@ func encodeList(e *encoder, l *ListValue) {
 	}
 	l.mu.RLock()
 	vals := l.deque.ToSlice()
-	capacity := l.deque.Cap()
 	l.mu.RUnlock()
-	e.u(uint64(capacity))
+	e.u(uint64(len(vals))) // formerly the deque capacity; no longer used
 	e.u(uint64(len(vals)))
 	for _, v := range vals {
 		e.str(v)
@@ -393,17 +392,13 @@ func decodeHash(d *decoder, hasCRDT bool) *HashValue {
 
 func decodeList(d *decoder, hasCRDT bool) *ListValue {
 	l := NewListValue()
-	capacity := d.u()
+	d.u() // formerly the deque capacity
 	n := d.count()
 	vals := make([]string, 0, n)
 	for i := 0; i < n && d.err == nil; i++ {
 		vals = append(vals, d.str())
 	}
-	if capacity > 1<<31 {
-		d.fail()
-		capacity = 0
-	}
-	l.deque = newDequeWithCapacity(vals, int(capacity))
+	l.deque = NewDequeWithElements(vals)
 	if hasCRDT {
 		l.gen = d.stamp()
 		r := newRGAList()
@@ -417,6 +412,7 @@ func decodeList(d *decoder, hasCRDT bool) *ListValue {
 			el.delTime = d.i()
 			r.elems[el.id] = el
 		}
+		r.reindex()
 		l.rga = r
 	}
 	return l

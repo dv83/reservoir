@@ -19,9 +19,43 @@ import "sort"
 // interleaving anomaly). Every element still survives and the order is
 // deterministic on all replicas; it is simply not guaranteed to keep each node's
 // run contiguous.
+//
+// Besides the element map, the list keeps derived state so that a write does
+// not reprocess the whole list (speed-up-cluster-lists): the live elements in
+// list order, the live count and the position bounds. Changes to the order
+// are also recorded as view steps, which the owning ListValue applies to its
+// read deque instead of rebuilding it.
 type rgaList struct {
 	elems map[hlcStamp]*rgaElem
+
+	// order holds the live elements sorted by (pos, id). It is valid unless
+	// stale (a decoded list), in which case it is built by sorting on first
+	// use.
+	order seq[*rgaElem]
+	stale bool
+
+	live           int
+	minPos, maxPos int64
+	hasPos         bool
+
+	// steps are the order changes not yet applied to the read view; rebuild
+	// means they are incomplete and the view must be rebuilt from values().
+	steps   []viewStep
+	rebuild bool
 }
+
+// viewStep is one change to the list's visible order.
+type viewStep struct {
+	kind  uint8 // stepInsert, stepRemove, stepSet
+	index int
+	value string
+}
+
+const (
+	stepInsert = iota
+	stepRemove
+	stepSet
+)
 
 // rgaElem is one list element. id is its globally-unique creation stamp (also
 // the final ordering tiebreak); pos is its dense-ish ordering key; valStamp is
@@ -45,25 +79,176 @@ func newRGAList() *rgaList {
 	return &rgaList{elems: make(map[hlcStamp]*rgaElem)}
 }
 
-// posBounds returns the current min and max pos over all elements (visible and
-// tombstoned), so a new push is ordered relative to everything ever seen. ok is
-// false when the list is empty. Delete placeholders sit at pos 0, which can only
-// pull the bounds outward and so never misplaces an append (max+1) or prepend
-// (min-1).
-func (r *rgaList) posBounds() (min, max int64, ok bool) {
+// elemLess is the list order: position, then id.
+func elemLess(a, b *rgaElem) bool {
+	if a.pos != b.pos {
+		return a.pos < b.pos
+	}
+	return b.id.After(a.id)
+}
+
+// reindex recomputes the derived state from the element map, for a list whose
+// map was filled directly (decoding). The order is left stale and built on
+// first use; the read view is taken to be in step already.
+func (r *rgaList) reindex() {
+	r.live, r.hasPos = 0, false
 	for _, e := range r.elems {
-		if !ok {
-			min, max, ok = e.pos, e.pos, true
-			continue
-		}
-		if e.pos < min {
-			min = e.pos
-		}
-		if e.pos > max {
-			max = e.pos
+		r.notePos(e.pos)
+		if !e.deleted {
+			r.live++
 		}
 	}
-	return min, max, ok
+	r.stale = true
+	r.order.fill(nil)
+	r.steps, r.rebuild = nil, false
+}
+
+// notePos widens the position bounds to include pos. The bounds cover every
+// element ever seen (tombstones and delete placeholders at pos 0 included) and
+// only move outward, so a new push is ordered beyond all of them.
+func (r *rgaList) notePos(pos int64) {
+	if !r.hasPos {
+		r.minPos, r.maxPos, r.hasPos = pos, pos, true
+		return
+	}
+	if pos < r.minPos {
+		r.minPos = pos
+	}
+	if pos > r.maxPos {
+		r.maxPos = pos
+	}
+}
+
+// ensureOrder rebuilds a stale order by sorting the live elements.
+func (r *rgaList) ensureOrder() {
+	if !r.stale {
+		return
+	}
+	items := make([]*rgaElem, 0, r.live)
+	for _, e := range r.elems {
+		if !e.deleted {
+			items = append(items, e)
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return elemLess(items[i], items[j]) })
+	r.order.fill(items)
+	r.stale = false
+}
+
+// goStale gives up on incremental maintenance until the next use of the order.
+func (r *rgaList) goStale() {
+	r.stale, r.rebuild = true, true
+	r.steps = r.steps[:0]
+	r.order.fill(nil)
+}
+
+func (r *rgaList) step(kind uint8, index int, value string) {
+	if r.rebuild {
+		return
+	}
+	if len(r.steps) > r.live+64 { // nobody is consuming them, or a huge batch
+		r.rebuild, r.steps = true, r.steps[:0]
+		return
+	}
+	r.steps = append(r.steps, viewStep{kind: kind, index: index, value: value})
+}
+
+// find returns where e is in the order: its index and position inside the
+// seq, or index -1 if it is not where the order says it should be (which
+// would mean the order is corrupt).
+func (r *rgaList) find(e *rgaElem) (i, ci, off int) {
+	n := r.order.len()
+	if n > 0 && r.order.at(0) == e {
+		return 0, 0, 0
+	}
+	i, ci, off = r.order.search(func(x *rgaElem) bool { return !elemLess(x, e) })
+	if i < n && r.order.chunks.at(ci).at(off) == e {
+		return i, ci, off
+	}
+	return -1, 0, 0
+}
+
+// addLive records that e has become a visible element.
+func (r *rgaList) addLive(e *rgaElem) {
+	r.live++
+	if r.stale {
+		r.rebuild = true
+		return
+	}
+	n := r.order.len()
+	switch {
+	case n == 0 || elemLess(r.order.at(n-1), e): // the usual push at the tail
+		r.order.insertAt(n, e)
+		r.step(stepInsert, n, e.value)
+	case elemLess(e, r.order.at(0)): // or at the head
+		r.order.insertAt(0, e)
+		r.step(stepInsert, 0, e.value)
+	default: // a concurrent push from another node lands in between
+		i, ci, off := r.order.search(func(x *rgaElem) bool { return !elemLess(x, e) })
+		r.order.insertIn(ci, off, e)
+		r.step(stepInsert, i, e.value)
+	}
+}
+
+// dropLive records that e is no longer visible. Call it before changing e.
+func (r *rgaList) dropLive(e *rgaElem) {
+	r.live--
+	if r.stale {
+		r.rebuild = true
+		return
+	}
+	i, ci, off := r.find(e)
+	if i < 0 {
+		r.goStale()
+		return
+	}
+	if i == 0 || i == r.order.len()-1 {
+		r.order.removeAt(i)
+	} else {
+		r.order.removeIn(ci, off)
+	}
+	r.step(stepRemove, i, "")
+}
+
+// valueChanged records a new value for the live element e.
+func (r *rgaList) valueChanged(e *rgaElem) {
+	if r.stale {
+		r.rebuild = true
+		return
+	}
+	i, _, _ := r.find(e)
+	if i < 0 {
+		r.goStale()
+		return
+	}
+	r.step(stepSet, i, e.value)
+}
+
+// takeView returns the steps that bring the read view up to date and clears
+// them; rebuild means the view must be rebuilt from values() instead.
+func (r *rgaList) takeView() (steps []viewStep, rebuild bool) {
+	steps, rebuild = r.steps, r.rebuild
+	r.steps, r.rebuild = r.steps[:0], false
+	return steps, rebuild
+}
+
+// first, last and at return live elements by visible index (nil if none).
+func (r *rgaList) first() *rgaElem { return r.at(0) }
+
+func (r *rgaList) last() *rgaElem { return r.at(r.live - 1) }
+
+func (r *rgaList) at(i int) *rgaElem {
+	r.ensureOrder()
+	if i < 0 || i >= r.order.len() {
+		return nil
+	}
+	return r.order.at(i)
+}
+
+// posBounds returns the min and max pos over all elements seen. ok is false
+// when there have been none.
+func (r *rgaList) posBounds() (min, max int64, ok bool) {
+	return r.minPos, r.maxPos, r.hasPos
 }
 
 // localAppend assigns a tail position to a new element and inserts it, returning
@@ -87,16 +272,20 @@ func (r *rgaList) localPrepend(id hlcStamp, value string) rgaElem {
 }
 
 func (r *rgaList) insertPositioned(id hlcStamp, pos int64, value string) rgaElem {
-	e := rgaElem{id: id, pos: pos, value: value, valStamp: id}
-	if cur, ok := r.elems[id]; ok && cur.deleted {
-		// A tombstone already won: keep it deleted but record the position/value
-		// so the state is complete.
-		cur.pos, cur.value, cur.valStamp = pos, value, id
-		return *cur
+	r.notePos(pos)
+	if cur, ok := r.elems[id]; ok {
+		if cur.deleted {
+			// A tombstone already won: keep it deleted but record the
+			// position/value so the state is complete.
+			cur.pos, cur.value, cur.valStamp = pos, value, id
+			return *cur
+		}
+		r.dropLive(cur) // re-insert of a live id: replace it
 	}
-	cp := e
-	r.elems[id] = &cp
-	return e
+	e := &rgaElem{id: id, pos: pos, value: value, valStamp: id}
+	r.elems[id] = e
+	r.addLive(e)
+	return *e
 }
 
 // applyInsert applies a replicated element. It is idempotent and tombstone-aware:
@@ -107,18 +296,24 @@ func (r *rgaList) applyInsert(e rgaElem) {
 	if !ok {
 		cp := e
 		r.elems[e.id] = &cp
+		r.notePos(cp.pos)
+		if !cp.deleted {
+			r.addLive(&cp)
+		}
 		return
 	}
 	if cur.deleted {
 		// Fill in position/value for a delete placeholder without resurrecting.
 		if cur.pos == 0 && cur.value == "" {
 			cur.pos, cur.value, cur.valStamp = e.pos, e.value, e.valStamp
+			r.notePos(cur.pos)
 		}
 		return
 	}
 	// Already present and live: keep the newer value under LWW.
 	if e.valStamp.After(cur.valStamp) {
 		cur.value, cur.valStamp = e.value, e.valStamp
+		r.valueChanged(cur)
 	}
 }
 
@@ -133,6 +328,9 @@ func (r *rgaList) applyDelete(id hlcStamp) {
 // by pure tests).
 func (r *rgaList) applyDeleteAt(id hlcStamp, atNanos int64) {
 	if cur, ok := r.elems[id]; ok {
+		if !cur.deleted {
+			r.dropLive(cur)
+		}
 		cur.deleted = true
 		if cur.delTime == 0 {
 			cur.delTime = atNanos
@@ -140,6 +338,7 @@ func (r *rgaList) applyDeleteAt(id hlcStamp, atNanos int64) {
 		return
 	}
 	r.elems[id] = &rgaElem{id: id, deleted: true, delTime: atNanos}
+	r.notePos(0)
 }
 
 // gcTombstones removes tombstones whose local deletion time predates
@@ -165,6 +364,7 @@ func (r *rgaList) setValue(id hlcStamp, value string, stamp hlcStamp) bool {
 	}
 	if stamp.After(cur.valStamp) {
 		cur.value, cur.valStamp = value, stamp
+		r.valueChanged(cur)
 		return true
 	}
 	return false
@@ -172,39 +372,25 @@ func (r *rgaList) setValue(id hlcStamp, value string, stamp hlcStamp) bool {
 
 // visible returns the live elements in list order (pos, then id).
 func (r *rgaList) visible() []rgaElem {
-	out := make([]rgaElem, 0, len(r.elems))
-	for _, e := range r.elems {
-		if !e.deleted {
-			out = append(out, *e)
-		}
+	r.ensureOrder()
+	out := make([]rgaElem, 0, r.order.len())
+	for _, e := range r.order.appendRange(nil, 0, r.order.len()) {
+		out = append(out, *e)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].pos != out[j].pos {
-			return out[i].pos < out[j].pos
-		}
-		// Equal position (concurrent push): order by id ascending.
-		return out[j].id.After(out[i].id)
-	})
 	return out
 }
 
 // values returns the visible element values in list order.
 func (r *rgaList) values() []string {
-	vis := r.visible()
-	out := make([]string, len(vis))
-	for i, e := range vis {
-		out[i] = e.value
+	r.ensureOrder()
+	out := make([]string, 0, r.order.len())
+	for _, e := range r.order.appendRange(nil, 0, r.order.len()) {
+		out = append(out, e.value)
 	}
 	return out
 }
 
 // length returns the number of visible elements.
 func (r *rgaList) length() int {
-	n := 0
-	for _, e := range r.elems {
-		if !e.deleted {
-			n++
-		}
-	}
-	return n
+	return r.live
 }

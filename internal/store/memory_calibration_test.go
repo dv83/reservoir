@@ -115,17 +115,8 @@ func TestAccountedMemoryTracksHeap(t *testing.T) {
 				s.DrainListDelta(k) // replication drains pending deltas
 			}
 		}},
-		{"list: 1 x 200K elements (20K in cluster)", func(s *LockFreeStore, cluster bool) {
-			// A CRDT list rebuilds its read view on every push, so the cluster
-			// case stays small; padding keys keep the store's own fixed heap
-			// from dominating it.
+		{"list: 1 x 200K elements", func(s *LockFreeStore, _ bool) {
 			n := 200000
-			if cluster {
-				n = 20000
-				for i := 0; i < 20000; i++ {
-					s.Set(fmt.Sprintf("pad:%012d", i), "x")
-				}
-			}
 			for i := 0; i < n; i += 1000 {
 				batch := make([]string, 1000)
 				for j := range batch {

@@ -93,22 +93,48 @@ func (s *LockFreeStore) ensureListRGA(list *ListValue) *rgaList {
 	for _, v := range list.deque.ToSlice() {
 		r.localAppend(s.nextListStamp(), v)
 	}
+	r.takeView() // the deque already holds these elements
 	list.rga = r
 	return r
 }
 
-// rematerialize rebuilds the deque read view from the RGA visible order and
-// records the changed descriptors for replication. The deque pointer is swapped
-// under lv.mu because readers (LRange/LIndex/LLen) access it under lv.mu after
-// releasing the shard lock, so the swap must exclude them.
+// rematerialize brings the deque read view up to date with the RGA and
+// records the changed descriptors for replication.
 func (list *ListValue) rematerialize(changed []rgaElem) {
-	newDeque := NewDequeWithElements(list.rga.values())
-	list.mu.Lock()
-	list.deque = newDeque
-	list.mu.Unlock()
+	list.syncView()
 	for _, e := range changed {
 		list.pending = append(list.pending, descFromElem(e))
 	}
+}
+
+// syncView applies the RGA's order changes since the last call to the deque,
+// or rebuilds the deque when the RGA could not track them step by step. It
+// runs under lv.mu because readers (LRange/LIndex/LLen) use the deque under
+// lv.mu after releasing the shard lock.
+func (list *ListValue) syncView() {
+	steps, rebuild := list.rga.takeView()
+	if rebuild {
+		newDeque := NewDequeWithElements(list.rga.values())
+		list.mu.Lock()
+		list.deque = newDeque
+		list.mu.Unlock()
+		return
+	}
+	if len(steps) == 0 {
+		return
+	}
+	list.mu.Lock()
+	for _, st := range steps {
+		switch st.kind {
+		case stepInsert:
+			list.deque.InsertAt(st.index, st.value)
+		case stepRemove:
+			list.deque.RemoveAt(st.index)
+		case stepSet:
+			list.deque.Set(st.index, st.value)
+		}
+	}
+	list.mu.Unlock()
 }
 
 // getListForWrite loads or creates the list at key for a CRDT write. Returns the
@@ -274,24 +300,22 @@ func (s *LockFreeStore) popCRDT(key string, count int, fromHead bool) ([]string,
 	}
 	list := sv.ListVal
 	r := s.ensureListRGA(list)
-	vis := r.visible()
-	if len(vis) == 0 {
+	if r.length() == 0 {
 		return nil, nil
 	}
-	if count > len(vis) {
-		count = len(vis)
+	if count > r.length() {
+		count = r.length()
 	}
 
 	now := time.Now().UnixNano()
 	popped := make([]string, 0, count)
 	changed := make([]rgaElem, 0, count)
 	for i := 0; i < count; i++ {
-		var e rgaElem
+		end := r.last()
 		if fromHead {
-			e = vis[i]
-		} else {
-			e = vis[len(vis)-1-i]
+			end = r.first()
 		}
+		e := *end
 		r.applyDeleteAt(e.id, now)
 		e.deleted = true
 		popped = append(popped, e.value)
@@ -318,15 +342,14 @@ func (s *LockFreeStore) lsetCRDT(key string, index int64, element string) error 
 	}
 	list := sv.ListVal
 	r := s.ensureListRGA(list)
-	vis := r.visible()
 	i := index
 	if i < 0 {
-		i += int64(len(vis))
+		i += int64(r.length())
 	}
-	if i < 0 || i >= int64(len(vis)) {
+	if i < 0 || i >= int64(r.length()) {
 		return pkgErrors.ErrIndexOutOfRange
 	}
-	target := vis[i]
+	target := *r.at(int(i))
 	stamp := s.nextListStamp()
 	r.setValue(target.id, element, stamp)
 	target.value, target.valStamp, target.deleted = element, stamp, false
@@ -412,8 +435,7 @@ func (s *LockFreeStore) ltrimCRDT(key string, start, stop int64) error {
 	}
 	list := sv.ListVal
 	r := s.ensureListRGA(list)
-	vis := r.visible()
-	n := int64(len(vis))
+	n := int64(r.length())
 	if n == 0 {
 		return nil
 	}
@@ -431,16 +453,26 @@ func (s *LockFreeStore) ltrimCRDT(key string, start, stop int64) error {
 	if stop >= n {
 		stop = n - 1
 	}
+	// Everything outside [start, stop] goes: a run at the tail, then a run
+	// at the head, each removed from its own end.
+	fromTail, fromHead := n-1-stop, start
+	if start > stop {
+		fromTail, fromHead = n, 0
+	}
 
 	now := time.Now().UnixNano()
-	changed := make([]rgaElem, 0)
-	for i := int64(0); i < n; i++ {
-		if start > stop || i < start || i > stop {
-			e := vis[i]
-			r.applyDeleteAt(e.id, now)
-			e.deleted = true
-			changed = append(changed, e)
-		}
+	changed := make([]rgaElem, 0, fromTail+fromHead)
+	drop := func(end *rgaElem) {
+		e := *end
+		r.applyDeleteAt(e.id, now)
+		e.deleted = true
+		changed = append(changed, e)
+	}
+	for i := int64(0); i < fromTail; i++ {
+		drop(r.last())
+	}
+	for i := int64(0); i < fromHead; i++ {
+		drop(r.first())
 	}
 	if len(changed) == 0 {
 		return nil
@@ -565,6 +597,7 @@ func (s *LockFreeStore) ApplyListDelta(key string, delta ListDelta) error {
 			// sender's incarnation, dropping the local elements.
 			raiseTombstone(shard, key, in)
 			list.rga = newRGAList()
+			list.rga.rebuild = true // the deque still shows the old incarnation
 			list.pending = nil
 			list.gen = in
 		}
@@ -575,6 +608,7 @@ func (s *LockFreeStore) ApplyListDelta(key string, delta ListDelta) error {
 	}
 	if list.rga == nil {
 		list.rga = newRGAList()
+		list.rga.rebuild = true // any plain elements are not part of the CRDT
 	}
 	r := list.rga
 
@@ -586,13 +620,8 @@ func (s *LockFreeStore) ApplyListDelta(key string, delta ListDelta) error {
 			r.applyInsert(d.elem())
 		}
 	}
-	// Rebuild the read view without re-queuing anything for replication. Swap
-	// under lv.mu so concurrent readers (which hold only lv.mu) never observe a
-	// torn pointer.
-	newDeque := NewDequeWithElements(r.values())
-	list.mu.Lock()
-	list.deque = newDeque
-	list.mu.Unlock()
+	// Update the read view without re-queuing anything for replication.
+	list.syncView()
 	s.logListDelta(key, list, delta.Elems)
 
 	if r.length() == 0 && len(r.elems) == 0 {

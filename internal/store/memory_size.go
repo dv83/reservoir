@@ -25,9 +25,12 @@ const (
 	setStampOverhead  = 44 // map[string]hlcStamp entry
 	hashStampOverhead = 40 // map[string]hashField entry
 
-	// rgaElemOverhead is a CRDT list element: the rgaElem allocation and its
-	// map[hlcStamp]*rgaElem entry. The value bytes are counted by the deque.
-	rgaElemOverhead = 152
+	// rgaElemOverhead is a CRDT list element: the rgaElem allocation, its
+	// map[hlcStamp]*rgaElem entry and its slot in the order index. The value
+	// bytes are counted by the deque. rgaListOverhead is the list's own CRDT
+	// state.
+	rgaElemOverhead = 164
+	rgaListOverhead = 280
 )
 
 // allocClasses are the Go allocator's small size classes.

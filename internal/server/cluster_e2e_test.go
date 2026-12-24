@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -746,5 +747,103 @@ func TestClusterLSMConverges(t *testing.T) {
 		if used > 256<<10*11/10 {
 			t.Errorf("node %d cache %d over its 256KB budget", i, used)
 		}
+	}
+}
+
+// drainList queues key's pending list delta for replication, as the command
+// handlers do after a list write.
+func (n *e2eNode) drainList(key string) {
+	if d, ok := n.store.DrainListDelta(key); ok {
+		if enc, err := encodeListDelta(d); err == nil {
+			n.cm.QueueReplication("LDELTA", key, enc)
+		}
+	}
+}
+
+// TestClusterLargeListConcurrentPushes (speed-up-cluster-lists): three nodes
+// push to and pop from one large list at the same time. Every node ends with
+// the same elements in the same order, and the work finishes quickly — each
+// write used to re-sort the whole list.
+func TestClusterLargeListConcurrentPushes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping cluster e2e test in -short mode")
+	}
+	nodes := newE2ECluster(t)
+	const base, perNode = 60000, 3000
+	batch := make([]string, 1000)
+	for i := 0; i < base; i += len(batch) {
+		for j := range batch {
+			batch[j] = fmt.Sprintf("base-%06d", i+j)
+		}
+		nodes[0].rpush("q", batch...)
+	}
+	if !eventually(10*time.Second, func() bool {
+		for _, nd := range nodes {
+			if n, _ := nd.store.LLen("q"); n != base {
+				return false
+			}
+		}
+		return true
+	}) {
+		t.Fatal("the base list did not replicate")
+	}
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for ni, nd := range nodes {
+		wg.Add(1)
+		go func(ni int, nd *e2eNode) {
+			defer wg.Done()
+			for i := 0; i < perNode; i++ {
+				nd.rpush("q", fmt.Sprintf("n%d-%05d", ni, i))
+				if i%3 == 0 {
+					_, _ = nd.store.LPush("q", fmt.Sprintf("h%d-%05d", ni, i))
+					nd.drainList("q")
+				}
+				if i%5 == 0 {
+					_, _ = nd.store.LPop("q", 1)
+					nd.drainList("q")
+				}
+			}
+		}(ni, nd)
+	}
+	wg.Wait()
+	same := func() bool {
+		want, _ := nodes[0].store.LRange("q", 0, -1)
+		for _, nd := range nodes[1:] {
+			got, _ := nd.store.LRange("q", 0, -1)
+			if len(got) != len(want) {
+				return false
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if !eventually(10*time.Second, same) {
+		fullReconcile(nodes)
+	}
+	if !same() {
+		for i, nd := range nodes {
+			n, _ := nd.store.LLen("q")
+			t.Logf("node %d: %d elements", i, n)
+		}
+		t.Fatal("nodes hold different lists")
+	}
+	n, _ := nodes[0].store.LLen("q")
+	t.Logf("%d concurrent writes per node on a %d-element list converged in %v; final length %d", perNode*23/15, base, time.Since(start), n)
+	// Every tail push survives (pops take from the head).
+	got, _ := nodes[1].store.LRange("q", -3*perNode-10, -1)
+	seen := 0
+	for _, v := range got {
+		if strings.HasPrefix(v, "n") {
+			seen++
+		}
+	}
+	if seen != 3*perNode {
+		t.Fatalf("%d of %d tail pushes present", seen, 3*perNode)
 	}
 }

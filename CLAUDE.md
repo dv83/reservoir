@@ -176,14 +176,18 @@ Reservoir supports multi-master clustering with automatic leader election, heart
 #### Manual Cluster Setup
 
 ```bash
+# All nodes of a cluster must be given the same --cluster-id (a node without
+# one generates its own and rejects joins from the others)
+CID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+
 # Start first node (creates new cluster)
-./reservoir --cluster-enabled --cluster-node-addr=127.0.0.1 --cluster-node-port=7379 --port=6379 --monitoring-enabled
+./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7379 --port=6379 --monitoring-enabled
 
 # Start second node (joins existing cluster)
-./reservoir --cluster-enabled --cluster-node-addr=127.0.0.1 --cluster-node-port=7380 --cluster-seed-nodes=127.0.0.1:7379 --port=6380 --monitoring-enabled --monitoring-addr=:8081
+./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7380 --cluster-seed-nodes=127.0.0.1:7379 --port=6380 --monitoring-enabled --monitoring-addr=:8081
 
 # Start third node (joins existing cluster)
-./reservoir --cluster-enabled --cluster-node-addr=127.0.0.1 --cluster-node-port=7381 --cluster-seed-nodes=127.0.0.1:7379 --port=6381 --monitoring-enabled --monitoring-addr=:8082
+./reservoir --cluster-enabled --cluster-id=$CID --cluster-node-addr=127.0.0.1 --cluster-node-port=7381 --cluster-seed-nodes=127.0.0.1:7379 --port=6381 --monitoring-enabled --monitoring-addr=:8082
 ```
 
 #### Testing Cluster Replication

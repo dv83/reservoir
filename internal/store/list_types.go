@@ -745,7 +745,7 @@ func (lv *ListValue) MemoryUsage() int64 {
 	size := lv.deque.MemoryUsage() + int64(unsafe.Sizeof(*lv))
 	if lv.rga != nil {
 		// O(1): the element values are counted by the deque.
-		size += int64(len(lv.rga.elems)) * rgaElemOverhead
+		size += rgaListOverhead + int64(len(lv.rga.elems))*rgaElemOverhead
 	}
 	return size
 }
