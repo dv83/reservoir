@@ -44,3 +44,5 @@ Three-node cluster on one machine, redis-benchmark with 50 clients and pipeline 
 Standalone lists (store-level, ns per operation, three runs each): push/pop pairs 310-480 before and 350-470 after; LRANGE 0 99 on 100K elements 1150 → 1060; LINDEX in the middle of 100K elements 75 → 235.
 
 Found while measuring, not caused by this change and not fixed here: under sustained load the cluster transport drops incoming replication messages when its 1000-message queue is full ("Incoming queue full, dropping message"); the sender is not told and does not resend, so the receivers stay behind until anti-entropy reaches the key's shard. It affects every data type (400K SETs at 220K rps left the other nodes 5% short) and is visible on a hot list because list writes are now fast enough to outrun the receiver.
+
+Measured afterwards: with 400K RPUSH on one node, the other two stayed at about 256K-295K elements and reached 400K after 22 minutes, through anti-entropy; the full LRANGE output was then identical on all three.
